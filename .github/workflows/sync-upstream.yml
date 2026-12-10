@@ -17,6 +17,8 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     if: github.repository != 'margbug01/MyDouyin'
+    outputs:
+      status: ${{ steps.merge.outputs.status }}
     steps:
       - name: Checkout fork main
         uses: actions/checkout@v4
@@ -85,3 +87,9 @@ jobs:
           else
             gh issue create --repo "${{ github.repository }}" --title "$title" --body "$body"
           fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.status == 'merged' && github.repository == 'Jiangshishou/MyDouyin'
+    uses: ./.github/workflows/release-fork.yml
+    secrets: inherit

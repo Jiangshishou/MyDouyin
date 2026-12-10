@@ -226,11 +226,10 @@ func init() {
 		// Plugin toggle, BYOK, glossary, scheduler, cache & summary
 		"请先在插件市场启用 Read Frog 插件":    "Enable the Read Frog plugin in Plugin Market first",
 		"请先登录 Read Frog 或配置自定义 API": "Sign in to Read Frog or configure a custom API first",
-		"内置功能扩展":                    "Built-in Extensions",
-		"Read Frog（陪读蛙）":            "Read Frog",
+		"功能扩展":           "Extensions",
+		"Read Frog（陪读蛙）": "Read Frog",
 		"覆盖视频翻译入口，提供双语字幕、AI 智能断句、术语表、自定义 API 与视频总结；停用恢复原生翻译": "Replaces player subtitle translation with bilingual captions, AI segmentation, glossary, custom APIs, and video summaries; disable to restore native translation",
 		"启用 Read Frog 插件开关": "Enable Read Frog plugin switch",
-		"内置扩展":              "Built-in",
 		"已启用":               "Enabled",
 		"已停用":               "Disabled",
 		"启用后覆盖播放器字幕翻译，提供账号额度 / 自定义 API、AI 智能断句、术语表与视频总结；停用后恢复 MyDouyin 原生翻译": "Replaces player subtitle translation with account credits / custom APIs, AI segmentation, glossary, and video summaries; disable to restore MyDouyin native translation",

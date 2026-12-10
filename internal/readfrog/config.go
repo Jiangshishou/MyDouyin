@@ -223,7 +223,7 @@ func DefaultSubtitleConfig() SubtitleConfig {
 	}
 }
 
-// IsPluginEnabled reports whether the Read Frog built-in plugin is enabled.
+// IsPluginEnabled reports whether the Read Frog plugin is enabled.
 func (c SubtitleConfig) IsPluginEnabled() bool {
 	return c.PluginEnabled == nil || *c.PluginEnabled
 }

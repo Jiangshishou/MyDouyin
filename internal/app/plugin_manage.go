@@ -210,7 +210,7 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 	}
 
 	if s.searching() {
-		s.group("内置功能扩展", func() {
+		s.group("功能扩展", func() {
 			on := a.rfPluginEnabled()
 			s.row("Read Frog（陪读蛙）", "覆盖视频翻译入口，提供双语字幕、AI 智能断句、术语表、自定义 API 与视频总结；停用恢复原生翻译", func() {
 				ui.Row(c.Key("plg-rf-srch-act")).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -371,8 +371,34 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 		})
 	}
 
-	// 3. Built-in functional extensions (Read Frog / 陪读蛙)
-	ui.Text(c, tl("内置功能扩展")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
+	// 3. Market plugin cards
+	ui.Text(c, tl("插件列表")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
+	allItems := a.mergedMarketItems(installedMap)
+	var visible []plugin.MarketItem
+	for _, it := range allItems {
+		_, isInstalled := installedMap[it.ID]
+		if marketMatchesGroupFilter(it.Group, a.pluginMarketFilter, isInstalled) {
+			visible = append(visible, it)
+		}
+	}
+
+	if len(visible) == 0 {
+		ui.Column(c.Key("plg-mkt-empty")).Padding(28, 16, 28, 16).Radius(12).AlignItems(ui.Center).
+			Background(pal.hover).Border(1, pal.hairline).Children(func() {
+			ui.Text(c, tl("暂无匹配的插件")).FontSize(13).TextColor(pal.muted)
+		})
+	} else {
+		ui.Column(c.Key("plg-mkt-list")).Gap(10).Children(func() {
+			for _, it := range visible {
+				it := it
+				inst, isInstalled := installedMap[it.ID]
+				a.renderMarketCard(c, it, inst, isInstalled)
+			}
+		})
+	}
+
+	// 4. Functional extensions (Read Frog / 陪读蛙)
+	ui.Text(c, tl("功能扩展")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
 	rfOn := a.rfPluginEnabled()
 	rfAccent := ui.Hex("#16A34A")
 	ui.Row(c.Key("plg-card-readfrog")).Padding(14, 16, 14, 14).Gap(14).Radius(12).AlignItems(ui.Center).
@@ -384,7 +410,7 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
 				ui.Text(c, tl("Read Frog（陪读蛙）")).FontSize(14).FontWeight(650).TextColor(pal.strong).SingleLine()
-				marketPill(c, "内置扩展", rfAccent.Alpha(0.15), rfAccent)
+				marketPill(c, "功能扩展", rfAccent.Alpha(0.15), rfAccent)
 				if rfOn {
 					okCol := ui.Hex("#10B981")
 					marketPill(c, "已启用", okCol.Alpha(0.16), okCol)
@@ -405,33 +431,6 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 				a.setRFPluginEnabled(rfOn)
 			}
 		})
-	})
-
-	// 4. Market plugin cards
-	ui.Text(c, tl("插件列表")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
-	allItems := a.mergedMarketItems(installedMap)
-	var visible []plugin.MarketItem
-	for _, it := range allItems {
-		_, isInstalled := installedMap[it.ID]
-		if marketMatchesGroupFilter(it.Group, a.pluginMarketFilter, isInstalled) {
-			visible = append(visible, it)
-		}
-	}
-
-	if len(visible) == 0 {
-		ui.Column(c.Key("plg-mkt-empty")).Padding(28, 16, 28, 16).Radius(12).AlignItems(ui.Center).
-			Background(pal.hover).Border(1, pal.hairline).Children(func() {
-			ui.Text(c, tl("暂无匹配的插件")).FontSize(13).TextColor(pal.muted)
-		})
-		return
-	}
-
-	ui.Column(c.Key("plg-mkt-list")).Gap(10).Children(func() {
-		for _, it := range visible {
-			it := it
-			inst, isInstalled := installedMap[it.ID]
-			a.renderMarketCard(c, it, inst, isInstalled)
-		}
 	})
 }
 

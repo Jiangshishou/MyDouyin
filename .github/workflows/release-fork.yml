@@ -1,0 +1,119 @@
+name: Release Fork (Windows)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'guides/**'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-fork-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Windows Update
+    if: github.repository == 'Jiangshishou/MyDouyin'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install NSIS and jq
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends nsis jq
+
+      - name: Cache NSIS
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mygo
+          key: mygo-build-${{ hashFiles('go.sum') }}
+
+      - name: Compute build version & changelog notes
+        id: ver
+        run: |
+          set -euo pipefail
+          base_ver=$(jq -r '.version' mygo.json)
+          build_ver="${base_ver}.${GITHUB_RUN_NUMBER}"
+          tag="v${build_ver}"
+          echo "base_ver=$base_ver" >> "$GITHUB_OUTPUT"
+          echo "build_ver=$build_ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if ! grep -qE "^## \[?v?${build_ver//./\\.}\]?([[:space:]]|$)" CHANGELOG.md; then
+            python3 - "$base_ver" "$build_ver" <<'PY'
+          import pathlib, re, sys
+
+          base_ver, build_ver = sys.argv[1], sys.argv[2]
+          p = pathlib.Path("CHANGELOG.md")
+          text = p.read_text(encoding="utf-8")
+          m = re.search(rf"(?ms)^## \[?v?{re.escape(base_ver)}\]?[^\n]*\n(.*?)(?=^## |\Z)", text)
+          upstream_notes = m.group(1).strip() if m else ""
+          section = (
+              f"## {build_ver}\n\n"
+              f"- **Read Frog（陪读蛙）扩展版（同步上游 v{base_ver}）**：\n"
+              f"  - 包含 Read Frog 账号与自定义 API（OpenAI / Anthropic / Gemini）、双语字幕分层面板、并发 AI 智能断句、术语表、本地磁盘缓存、三模式 SRT 导出与 AI 视频总结。\n"
+          )
+          if upstream_notes:
+              section += f"\n### 上游 v{base_ver} 更新内容\n\n{upstream_notes}\n"
+          lines = text.splitlines(keepends=True)
+          out = []
+          inserted = False
+          for line in lines:
+              if not inserted and line.startswith("## "):
+                  out.append(section + "\n")
+                  inserted = True
+              out.append(line)
+          if not inserted:
+              out.append("\n" + section)
+          p.write_text("".join(out), encoding="utf-8")
+          PY
+          fi
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          BUILD_VER: ${{ steps.ver.outputs.build_ver }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            notes=$(awk -v ver="$BUILD_VER" '
+              $0 ~ "^## " ver "([[:space:]]|$)" { in_sec=1; next }
+              in_sec && /^## / { exit }
+              in_sec { print }
+            ' CHANGELOG.md)
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft --target main --title "MyDouyin-ReadFrog ${TAG}" --notes "$notes"
+          fi
+
+      - name: Build, sign & upload Windows update artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          BUILD_VER: ${{ steps.ver.outputs.build_ver }}
+        run: |
+          go tool mygo build -platform windows/amd64 -version "$BUILD_VER" -upload
+
+      - name: Upload standalone MyDouyin.exe & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          gh release upload "$TAG" build.noindex/windows-amd64/MyDouyin.exe --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

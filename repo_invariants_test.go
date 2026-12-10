@@ -22,16 +22,18 @@ type mygoConfig struct {
 		MinimumSystemVersion string `json:"minimumSystemVersion"`
 	} `json:"macos"`
 	Updates struct {
-		URL    string `json:"url"`
-		Deltas int    `json:"deltas"`
-		S3     struct {
+		PublicKey string `json:"publicKey"`
+		GitHub    string `json:"github"`
+		URL       string `json:"url"`
+		Deltas    int    `json:"deltas"`
+		S3        struct {
 			Bucket string `json:"bucket"`
 			Prefix string `json:"prefix"`
 		} `json:"s3"`
 	} `json:"updates"`
 }
 
-// TestReleaseConfigInvariants enforces release packaging, R2 mirror config,
+// TestReleaseConfigInvariants enforces release packaging, update feed config,
 // delta count, and release retention defaults in code instead of prose.
 func TestReleaseConfigInvariants(t *testing.T) {
 	raw, err := os.ReadFile("mygo.json")
@@ -53,24 +55,30 @@ func TestReleaseConfigInvariants(t *testing.T) {
 	if cfg.Updates.Deltas != 1 {
 		t.Errorf("mygo.json updates.deltas = %d, want 1 (avoid fetching many historical full archives)", cfg.Updates.Deltas)
 	}
-	if cfg.Updates.URL == "" || cfg.Updates.S3.Bucket == "" || cfg.Updates.S3.Prefix == "" {
-		t.Fatalf("mygo.json missing R2 update settings: %+v", cfg.Updates)
-	}
-
-	pubRaw, err := os.ReadFile(filepath.Join("scripts", "publish-release.sh"))
-	if err != nil {
-		t.Fatalf("read scripts/publish-release.sh: %v", err)
-	}
-	pub := string(pubRaw)
-	checks := map[string]string{
-		"R2_BUCKET":     cfg.Updates.S3.Bucket,
-		"R2_PREFIX":     cfg.Updates.S3.Prefix,
-		"R2_PUBLIC_URL": cfg.Updates.URL,
-	}
-	for envKey, want := range checks {
-		wantAssign := "${" + envKey + ":-" + want + "}"
-		if !strings.Contains(pub, wantAssign) {
-			t.Errorf("scripts/publish-release.sh default for %s drifted from mygo.json (want %q)", envKey, wantAssign)
+	switch {
+	case cfg.Updates.GitHub != "" && cfg.Updates.URL == "":
+		if strings.Count(cfg.Updates.GitHub, "/") != 1 || strings.TrimSpace(cfg.Updates.PublicKey) == "" {
+			t.Fatalf("mygo.json invalid GitHub update settings: %+v", cfg.Updates)
+		}
+	default:
+		if cfg.Updates.URL == "" || cfg.Updates.S3.Bucket == "" || cfg.Updates.S3.Prefix == "" {
+			t.Fatalf("mygo.json missing R2 update settings: %+v", cfg.Updates)
+		}
+		pubRaw, err := os.ReadFile(filepath.Join("scripts", "publish-release.sh"))
+		if err != nil {
+			t.Fatalf("read scripts/publish-release.sh: %v", err)
+		}
+		pub := string(pubRaw)
+		checks := map[string]string{
+			"R2_BUCKET":     cfg.Updates.S3.Bucket,
+			"R2_PREFIX":     cfg.Updates.S3.Prefix,
+			"R2_PUBLIC_URL": cfg.Updates.URL,
+		}
+		for envKey, want := range checks {
+			wantAssign := "${" + envKey + ":-" + want + "}"
+			if !strings.Contains(pub, wantAssign) {
+				t.Errorf("scripts/publish-release.sh default for %s drifted from mygo.json (want %q)", envKey, wantAssign)
+			}
 		}
 	}
 

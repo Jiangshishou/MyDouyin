@@ -11,13 +11,8 @@
     "icon.png"
   ],
   "updates": {
-    "publicKey": "B7L0fiMl3NgA3GUVbRP8BQpLcQ2dQRgQYgwPjEd2164=",
-    "url": "https://dl.imclawd.tech/mydouyin",
-    "s3": {
-      "bucket": "almago-releases",
-      "prefix": "mydouyin",
-      "endpoint": "https://f89ce9ab40a8617053dbcbb255991ea3.r2.cloudflarestorage.com"
-    },
+    "publicKey": "Y1kBkMgK4ADwU7UpubL20NNONJudA35Rg6aRNszGZCQ=",
+    "github": "Jiangshishou/MyDouyin",
     "deltas": 1
   }
 }
