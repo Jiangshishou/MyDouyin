@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"douyin/internal/hg/hgsign"
+	"douyin/internal/media"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
@@ -877,14 +878,15 @@ func parseFallbackPlaybackWithAPI(raw []byte, ctKey, episodeID string) (Playback
 
 func parseVideoModel(body []byte, envelopeExpiry int64, episodeID string) (Playback, string, error) {
 	var video struct {
-		VideoID     flexText        `json:"video_id"`
-		Duration    float64         `json:"video_duration"`
-		URLExpire   flexNum         `json:"url_expire"`
-		ExpireTime  flexNum         `json:"expire_time"`
-		KeySeed     string          `json:"key_seed"`
-		VideoList   json.RawMessage `json:"video_list"`
-		Dynamic     json.RawMessage `json:"dynamic_video"`
-		FallbackAPI json.RawMessage `json:"fallback_api"`
+		VideoID     flexText         `json:"video_id"`
+		Duration    float64          `json:"video_duration"`
+		URLExpire   flexNum          `json:"url_expire"`
+		ExpireTime  flexNum          `json:"expire_time"`
+		KeySeed     string           `json:"key_seed"`
+		VideoList   json.RawMessage  `json:"video_list"`
+		Dynamic     json.RawMessage  `json:"dynamic_video"`
+		FallbackAPI json.RawMessage  `json:"fallback_api"`
+		BigThumbs   []media.BigThumb `json:"big_thumbs"` // as Douyin's: read 2026-12-11, 130 frames for a 2:10 episode
 	}
 	if err := json.Unmarshal(body, &video); err != nil {
 		return Playback{}, "", fmt.Errorf("hg: playback model is not JSON: %w", err)
@@ -914,6 +916,7 @@ func parseVideoModel(body []byte, envelopeExpiry int64, episodeID string) (Playb
 		EpisodeID: episodeID,
 		VideoID:   string(video.VideoID),
 		Duration:  time.Duration(int(video.Duration+0.5)) * time.Second,
+		Frames:    media.BigThumbFrames(video.BigThumbs),
 	}
 	if exp := cmp.Or(int64(video.URLExpire), int64(video.ExpireTime), envelopeExpiry); exp > 0 {
 		out.ExpiresAt = time.Unix(exp, 0)

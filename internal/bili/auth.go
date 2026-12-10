@@ -388,6 +388,12 @@ func (c *Client) AppQRGenerate(ctx context.Context) (QRCode, error) {
 // TV/App OAuth QR code. On success it stores the returned access_key (plus
 // refresh_token, expiry, and Web cookies when present) per Bilibili account.
 func (c *Client) AppQRPoll(ctx context.Context, authCode string) (QRPollResult, error) {
+	return c.appQRPoll(ctx, authCode, true)
+}
+
+// appQRPoll with adoptWebCookies false only attaches the access_key to the
+// matching signed-in account and keeps its Web cookies.
+func (c *Client) appQRPoll(ctx context.Context, authCode string, adoptWebCookies bool) (QRPollResult, error) {
 	authCode = strings.TrimSpace(authCode)
 	if authCode == "" {
 		return QRPollResult{}, errors.New("bili: empty auth_code")
@@ -511,7 +517,7 @@ func (c *Client) AppQRPoll(ctx context.Context, authCode string) (QRPollResult, 
 
 		needNav := false
 		c.mu.Lock()
-		if cookieSess.SESSDATA != "" {
+		if adoptWebCookies && cookieSess.SESSDATA != "" {
 			if cookieSess.DedeUserID == "" && midStr != "" {
 				cookieSess.DedeUserID = midStr
 			}
@@ -604,6 +610,80 @@ func (c *Client) AppQRPoll(ctx context.Context, authCode string) (QRPollResult, 
 		}
 		return QRPollResult{Status: QRWaiting, Message: msg}, nil
 	}
+}
+
+// ensureAppToken returns the active account's App access_key, deriving one from
+// its Web login when it has none, so a Web login alone opens the personalized
+// App feed. A failed attempt is not repeated for the same account for 10 minutes.
+func (c *Client) ensureAppToken(ctx context.Context) string {
+	if ak := c.appAccessKey(); ak != "" {
+		return ak
+	}
+	c.appAuthMu.Lock()
+	defer c.appAuthMu.Unlock()
+	if ak := c.appAccessKey(); ak != "" {
+		return ak
+	}
+	c.mu.RLock()
+	sess := c.session
+	c.mu.RUnlock()
+	mid := sessionMID(sess)
+	if !sessionValid(sess) || sess.BiliJCT == "" || mid == "" {
+		return ""
+	}
+	if mid == c.appAuthMID && c.now().Sub(c.appAuthAt) < 10*time.Minute {
+		return ""
+	}
+	c.appAuthMID, c.appAuthAt = mid, c.now()
+	if err := c.appAuthWithWeb(ctx, sess); err != nil {
+		return ""
+	}
+	return c.appAccessKey()
+}
+
+// appAuthWithWeb confirms a fresh TV auth code with sess's Web cookies, the way
+// the phone does after scanning, then polls it for the access_key.
+func (c *Client) appAuthWithWeb(ctx context.Context, sess Session) error {
+	qr, err := c.AppQRGenerate(ctx)
+	if err != nil {
+		return err
+	}
+	form := url.Values{"auth_code": {qr.Key}, "csrf": {sess.BiliJCT}, "scanning_type": {"3"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.passportURL+"/x/passport-tv-login/h5/qrcode/confirm", strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", c.passportURL+"/")
+	req.Header.Set("Cookie", c.cookieHeaderForSession(ctx, sess))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxJSONBodyBytes))
+	resp.Body.Close()
+	if rerr != nil {
+		return rerr
+	}
+	var env struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if env.Code != 0 {
+		return &apiError{Code: env.Code, Message: env.Message}
+	}
+	res, err := c.appQRPoll(ctx, qr.Key, false)
+	if err != nil {
+		return err
+	}
+	if res.Status != QRSuccess {
+		return errors.New("bili: " + res.Message)
+	}
+	return nil
 }
 
 func extractSessionCookies(cookies []*http.Cookie, callbackURL string) Session {

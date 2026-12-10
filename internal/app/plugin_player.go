@@ -470,13 +470,6 @@ func (pl *pluginPlayer) lookupCachedLine(key string) (plugin.LineOption, bool) {
 	return c.line, true
 }
 
-func (pl *pluginPlayer) stageKey() string {
-	if pl == nil {
-		return ""
-	}
-	return fmt.Sprintf("%s:%s:%s:%s", pl.pluginID, pl.card.ID, pl.currentEpisodeToken(), pl.stream.ProviderID)
-}
-
 func (pl *pluginPlayer) releasePlayer() {
 	if pl == nil {
 		return
@@ -2581,9 +2574,9 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && pl.hud.overlayHovered
-		pinned := pl.paused || pl.dragging || pl.loading || pl.errMsg != "" || isAudioStage ||
+		pinned := pl.paused || pl.dragging || pl.errMsg != "" || isAudioStage ||
 			pl.lineOpen || pl.speedOpen || pl.volumeOpen || pl.subtitleOpen || pl.dmSettingsOpen || overBar || overOverlay
-		wantControls, hideIn := pl.hud.want(pl.stageKey(), now, px, py, over, pinned)
+		wantControls, hideIn := pl.hud.want(now, px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -2655,6 +2648,9 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		}
 
 		a.pluginControls(c, p, pl, pl.currentPos(), dur, bounds.W, alpha, wantControls)
+		if !a.clear && pl.pl.vp != nil {
+			a.miniProgress(c, prefix+"-mini-progress", pl.at, dur, !pl.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -3073,13 +3069,7 @@ func (a *app) pluginProgress(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			tipText := biliClock(hoverAt)
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key(prefix + "-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).PaddingX(8).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(tipText)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // plugins give no preview frames
 		})
 	}
 }

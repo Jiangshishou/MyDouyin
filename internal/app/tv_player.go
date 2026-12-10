@@ -1933,9 +1933,9 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		bounds := box.Bounds()
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-72
-		pinned := tp.paused || tp.dragging || tp.loading || tp.errMsg != "" || tp.detailErr != "" ||
+		pinned := tp.paused || tp.dragging || tp.errMsg != "" || tp.detailErr != "" ||
 			tp.menuOpen() || overBar || tp.hud.overlayHovered
-		wantControls, hideIn := tp.hud.want(tp.stageKey(), c.Now(), px, py, over, pinned)
+		wantControls, hideIn := tp.hud.want(c.Now(), px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -1983,6 +1983,9 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		}
 		tp.hud.overlayHovered = a.tvStageTop(c, tp, alpha, wantControls)
 		a.tvControls(c, tp, at, dur, bounds.W, alpha, wantControls)
+		if !a.clear && tp.pl.vp != nil {
+			a.miniProgress(c, "tv-mini-progress", tp.at, dur, !tp.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -2359,12 +2362,8 @@ func (a *app) tvProgress(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
 	})
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key("tv-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(biliClock(time.Duration(float64(dur)*float64(pointer))))).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			hoverAt := time.Duration(float64(dur) * float64(pointer))
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // TVBox sources give no preview frames
 		})
 	}
 }

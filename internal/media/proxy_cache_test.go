@@ -89,6 +89,41 @@ func TestVODProxyCacheRewindHitsMemoryAndReleasesOnClose(t *testing.T) {
 	}
 }
 
+// A hole filled from upstream up to a cached island ends with the body's EOF;
+// the response must go on into the island, not stop short of its length.
+// AVPlayer took the short body for a lost connection on every load of a
+// 29-minute 4K Douyin video (#522).
+func TestVODProxyCacheFillsHoleUpToCachedIsland(t *testing.T) {
+	payload := make([]byte, 1200<<10)
+	for i := range payload {
+		payload[i] = byte((i*31 + i/257) & 0xff)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "clip.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	pu, release, err := localProxy.register(context.Background(), srv.URL+"/clip.mp4", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	// The player's first read takes the preflight's connection (headRest).
+	if code, got := httpGetRange(t, pu, fmt.Sprintf("0-%d", 300<<10-1)); code != http.StatusPartialContent || !bytes.Equal(got, payload[:300<<10]) {
+		t.Fatalf("first range: status=%d len=%d", code, len(got))
+	}
+	island, islandEnd := 900<<10, 950<<10-1
+	if code, got := httpGetRange(t, pu, fmt.Sprintf("%d-%d", island, islandEnd)); code != http.StatusPartialContent || !bytes.Equal(got, payload[island:islandEnd+1]) {
+		t.Fatalf("island range: status=%d len=%d", code, len(got))
+	}
+	start, end := 3789, 1100<<10-1
+	code, got := httpGetRange(t, pu, fmt.Sprintf("%d-%d", start, end))
+	if code != http.StatusPartialContent || !bytes.Equal(got, payload[start:end+1]) {
+		t.Fatalf("range across the island: status=%d len=%d want=%d", code, len(got), end-start+1)
+	}
+}
+
 func TestVODProxyCacheCENCDecryptRewindHitsMemory(t *testing.T) {
 	// Build a progressive CENC MP4 larger than cencProbeSize (64 KiB) so mdat
 	// playback fetches from upstream and rewinds verify raw-ciphertext caching

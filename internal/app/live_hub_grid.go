@@ -489,7 +489,6 @@ func (a *app) liveToggleFullScreen(slotIdx int) {
 			}
 		}
 	}
-	l.cells[slotIdx].hud.key = ""
 	a.setFullScreen(true)
 }
 
@@ -1961,7 +1960,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 		overTop := over && bounds.H > 0 && py <= 48
 		overBar := over && bounds.H > 0 && py >= bounds.H-52
 		pinned := cell.paused || cell.menuOpen != "" || overBar || (inFullScreen && overTop) || cell.state == livepkg.StateOffline
-		wantControls, hideIn := cell.hud.want(string(cell.platform)+":"+cell.roomID, c.Now(), px, py, over, pinned)
+		wantControls, hideIn := cell.hud.want(c.Now(), px, py, over, pinned)
 		if hideIn > 0 {
 			c.After(hideIn)
 		}

@@ -202,10 +202,12 @@ func (f *biliCommentFeed) find(rpid int64) *bili.Comment {
 // biliPlayer manages active 16:9 video playback, multi-P / UGC season
 // switching, protobuf danmaku, read-only comments, and related videos.
 type biliPlayer struct {
-	video    bili.Video
-	detail   bili.VideoDetail
-	partIdx  int
-	playlist *biliPlaylist
+	video     bili.Video
+	frames    *media.Frames // the seek preview's frames of part framesCID (videoshot), nil until they came
+	framesCID int64         // the part frames are for, or are being asked for
+	detail    bili.VideoDetail
+	partIdx   int
+	playlist  *biliPlaylist
 
 	// Optional Bangumi / PGC season state when playing PGC episodes.
 	pgc         *bili.PGCSeason
@@ -2111,10 +2113,10 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 			bp.chaptersOpen = false
 		}
 		bp.clearWas = a.clear
-		pinned := bp.paused || bp.dragging || (bp.loading && !a.clear) || bp.errMsg != "" ||
+		pinned := bp.paused || bp.dragging || bp.errMsg != "" ||
 			bp.qualityOpen || bp.speedOpen || bp.volumeOpen || bp.dmSettingsOpen || bp.subtitleOpen || bp.chaptersOpen || bp.coinOpen || bp.favOpen || overBar || overOverlay ||
 			bp.sponsor.menuOpen || bp.sponsor.hovered || bp.accel.menuOpen
-		wantControls, hideIn := bp.hud.wantClear(bp.stageKey(), now, px, py, over, pinned, a.clear) // 清屏: the next part shows no bars (#330)
+		wantControls, hideIn := bp.hud.want(now, px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -2199,28 +2201,36 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		}
 
 		a.biliControls(c, bp, at, dur, bounds.W, alpha, wantControls)
-		a.biliMiniProgress(c, bp, dur, alpha)
+		if !a.clear && bp.pl.vp != nil { // 清屏 shows no bars (#330)
+			a.miniProgress(c, "bili-mini-progress", bp.at, dur, !bp.paused, alpha, pal.accent)
+		}
 	})
 }
 
-// biliMiniProgress is bilibili.com's thin line along the stage's foot while
-// the controls are hidden (#335): how far the video is without moving the
-// mouse. It fades in as they fade out; 清屏 and 小窗 leave it out.
-func (a *app) biliMiniProgress(c *ui.Context, bp *biliPlayer, dur time.Duration, controlsAlpha float32) {
-	if a.clear || a.pipOn || bp.pl.vp == nil || dur <= 0 || controlsAlpha >= 0.99 {
+// biliEnsureFrames asks for the seek preview's frames of the part playing,
+// once a part: the first time the pointer goes over the progress bar.
+func (a *app) biliEnsureFrames(bp *biliPlayer) {
+	b := a.bili
+	cid := bp.currentCID()
+	if b == nil || b.svc == nil || cid <= 0 || bp.framesCID == cid {
 		return
 	}
-	accent := pal.accent
-	ui.Box(c.Key("bili-mini-progress")).Absolute().Left(0).Right(0).Bottom(0).Height(3).
-		Opacity(1 - controlsAlpha).PassThrough().Label(tl("迷你进度条")).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			f := max(0, min(1, float32(bp.at())/float32(dur)))
-			if !bp.paused {
-				p.AnimationFrameRate(progressFPS)
+	bvid := bp.video.BVID
+	if ep, ok := bp.currentPGCEpisode(); ok && ep.BVID != "" {
+		bvid = ep.BVID
+	}
+	bp.framesCID, bp.frames = cid, nil
+	svc := b.svc
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+		fr, err := svc.VideoShot(ctx, bvid, cid)
+		cancel()
+		a.post(func() {
+			if err == nil && b.player == bp && bp.framesCID == cid {
+				bp.frames = fr
 			}
-			p.Fill(r, ui.RGBA(255, 255, 255, 0.25), 0)
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * f, H: r.H}, accent, 0)
 		})
+	}()
 }
 
 // danmakuBand is the rows of a stage bullet comments fly in: the picture's
@@ -2604,24 +2614,21 @@ func (a *app) biliProgress(c *ui.Context, bp *biliPlayer, at, dur time.Duration)
 		}
 	})
 	if hot && dur > 0 && w > 0 {
+		a.biliEnsureFrames(bp)
 		bar.Children(func() {
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
 			tipText := biliClock(hoverAt)
-			tipW := float32(60)
 			if ch, ok := bili.ActiveChapter(bp.chapters, hoverAt); ok && ch.Title != "" {
 				tipText = tipText + " · " + ch.Title
 			}
 			if name := sponsorMarkAt(marks, pointer, w); name != "" {
 				tipText = tipText + " · " + tl(name)
 			}
-			if tipText != biliClock(hoverAt) {
-				tipW = min(max(120, float32(len([]rune(tipText))*10+24)), min(280, w))
+			var fr *media.Frames
+			if bp.framesCID == bp.currentCID() && !a.pipOn {
+				fr = bp.frames
 			}
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key("bili-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).PaddingX(8).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(tipText)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			seekTip(c, a.bili.img, fr, w, pointer, hoverAt, tipText)
 		})
 	}
 }
@@ -2956,7 +2963,7 @@ func (a *app) biliDrawer(c *ui.Context, b *biliApp, bp *biliPlayer, sideW float3
 	drawer := a.panelWidth(ui.Column(c.Key("bili-drawer")).MinHeight(0).Radius(12).Clip(), sideW)
 	drawer.Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		if !a.commentsBelow {
-			sideResizer(c, "bili-drawer-resizer", "侧栏宽度分隔条", &a.biliDrawerW, sideW)
+			sideResizer(c, "bili-drawer-resizer", "侧栏宽度分隔条", &a.biliDrawerW, &a.biliDrawerDrag, sideW)
 		}
 		if !immersive {
 			a.biliClassicDrawerHead(c, b, bp)

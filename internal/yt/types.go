@@ -187,6 +187,7 @@ type WatchSession struct {
 	PlayabilityErr  string
 	NeedSignIn      bool               // YouTube wants a sign-in and no web sign-in got past it
 	Loudness        media.LoudnessMeta // the track's integrated loudness from playerConfig.audioConfig
+	Frames          *media.Frames      // the seek preview's frames (storyboards), if the player gave them
 }
 
 // VideoDetail holds rich metadata displayed on the 16:9 watch page.

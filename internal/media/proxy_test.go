@@ -1464,6 +1464,62 @@ func TestFetchFastFailsUnhealthyRedirectHostAndAvoidsIt(t *testing.T) {
 	}
 }
 
+// On a slow link each step of the hop to a redirect target (connect, TLS,
+// first byte) takes its time, together past redirectHopTimeout: a target that
+// keeps answering is slow, not dead, and must play rather than be avoided.
+// A phone hotspot under load turned every Douyin and Bilibili CDN into a
+// "bad" one this way, and every video failed for minutes (#522).
+func TestFetchWaitsForSlowRedirectTargetThatKeepsProgressing(t *testing.T) {
+	oldHop, oldTTL := redirectHopTimeout, redirectBadTTL
+	redirectHopTimeout = 150 * time.Millisecond
+	redirectBadTTL = time.Minute
+	defaultRedirectHealth.reset()
+	t.Cleanup(func() {
+		redirectHopTimeout = oldHop
+		redirectBadTTL = oldTTL
+		defaultRedirectHealth.reset()
+	})
+
+	const step = 100 * time.Millisecond
+	slowCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(step)
+		_, _ = io.WriteString(w, "slow-body")
+	}))
+	defer slowCDN.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, slowCDN.URL+"/clip", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	cdnAddr := strings.TrimPrefix(slowCDN.URL, "http://")
+	tr := origin.Client().Transport.(*http.Transport).Clone()
+	dial := (&net.Dialer{}).DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == cdnAddr {
+			time.Sleep(step)
+		}
+		return dial(ctx, network, addr)
+	}
+	client := &http.Client{Transport: tr}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL+"/video", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := fetch(client, req)
+	if err != nil {
+		t.Fatalf("fetch through a slow but answering CDN: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(got) != "slow-body" {
+		t.Fatalf("body = %q, want slow-body", got)
+	}
+	if defaultRedirectHealth.isBad(strings.ToLower(cdnAddr), time.Now()) {
+		t.Fatal("a slow CDN that answered was marked unhealthy")
+	}
+}
+
 func TestFetchSelfHealsRecoveredSingleTargetRedirect(t *testing.T) {
 	oldHop, oldTTL := redirectHopTimeout, redirectBadTTL
 	redirectHopTimeout = 100 * time.Millisecond

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -361,10 +362,11 @@ func TestAppRecommendSignsAccessKeyAndHandlesExpiredTokenGracefully(t *testing.T
 	dir := t.TempDir()
 	now := time.Unix(1735689600, 0)
 	c := New(Config{
-		ProfileDir: dir,
-		BaseURL:    srv.URL,
-		AppBaseURL: srv.URL,
-		HTTPClient: srv.Client(),
+		ProfileDir:  dir,
+		BaseURL:     srv.URL,
+		AppBaseURL:  srv.URL,
+		PassportURL: srv.URL,
+		HTTPClient:  srv.Client(),
 	})
 	c.nowFn = func() time.Time { return now }
 	c.SetSession(Session{
@@ -434,5 +436,59 @@ func TestAppRecommendSignsAccessKeyAndHandlesExpiredTokenGracefully(t *testing.T
 	cReload := New(Config{ProfileDir: dir})
 	if !cReload.LoggedIn() || cReload.HasAppAuth() {
 		t.Fatalf("reloaded state after token clear: loggedIn=%v hasAppAuth=%v", cReload.LoggedIn(), cReload.HasAppAuth())
+	}
+}
+
+// A Web login from before App auth existed gets its access_key without another
+// QR scan, and keeps its own Web cookies.
+func TestAppRecommendDerivesAccessKeyFromWebLogin(t *testing.T) {
+	t.Parallel()
+	var authCodes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
+		case "/x/passport-tv-login/qrcode/auth_code":
+			authCodes.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"url":"https://example.invalid/h5?auth_code=AC1","auth_code":"AC1"}}`))
+		case "/x/passport-tv-login/h5/qrcode/confirm":
+			_ = r.ParseForm()
+			if r.PostForm.Get("auth_code") != "AC1" || r.PostForm.Get("csrf") != "CSRF_WEB" || !strings.Contains(r.Header.Get("Cookie"), "SESSDATA=SESS_WEB") {
+				_, _ = w.Write([]byte(`{"code":-101,"message":"账号未登录"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"OK"}`))
+		case "/x/passport-tv-login/qrcode/poll":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"token_info":{"mid":1001,"access_token":"AK_DERIVED","refresh_token":"RT","expires_in":15552000},"cookie_info":{"cookies":[{"name":"SESSDATA","value":"SESS_TV"},{"name":"bili_jct","value":"CSRF_TV"}]}}}`))
+		case "/x/v2/feed/index":
+			title := "游客推荐视频"
+			if r.URL.Query().Get("access_key") == "AK_DERIVED" {
+				title = "个性化推荐视频"
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"card_goto":"av","goto":"av","title":"` + title + `","args":{"aid":80433022,"up_id":546195,"up_name":"老番茄"},"avatar":{"cover":"https://i0.hdslb.com/bfs/face/a.jpg"}}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Config{ProfileDir: t.TempDir(), BaseURL: srv.URL, AppBaseURL: srv.URL, PassportURL: srv.URL, HTTPClient: srv.Client()})
+	c.SetSession(Session{SESSDATA: "SESS_WEB", BiliJCT: "CSRF_WEB", DedeUserID: "1001", RefreshToken: "WEB_RT", Account: Account{MID: 1001, Name: "老用户"}})
+
+	for range 2 {
+		videos, err := c.AppRecommend(context.Background(), 0, true)
+		if err != nil {
+			t.Fatalf("AppRecommend: %v", err)
+		}
+		if len(videos) != 1 || videos[0].Title != "个性化推荐视频" || videos[0].Owner.Avatar == "" {
+			t.Fatalf("want a personalized card with an UP avatar, got %+v", videos)
+		}
+	}
+	if n := authCodes.Load(); n != 1 {
+		t.Fatalf("access_key should be derived once and reused, auth codes requested: %d", n)
+	}
+	accs := c.Accounts()
+	if !c.HasAppAuth() || len(accs) != 1 || accs[0].Session.SESSDATA != "SESS_WEB" || accs[0].Session.RefreshToken != "WEB_RT" {
+		t.Fatalf("Web cookies must stay as they were: hasApp=%v accounts=%+v", c.HasAppAuth(), accs)
 	}
 }

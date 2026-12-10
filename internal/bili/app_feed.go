@@ -83,13 +83,14 @@ func isAppTokenInvalidCode(code int) bool {
 }
 
 // AppRecommend fetches Bilibili's mobile App personalized homepage recommendation
-// feed (GET /x/v2/feed/index), attaching active access_key (when authorized) and
-// account/device cookies. If an attached access_key is rejected as expired or
-// invalid, only the App token is cleared (Web cookies remain intact) and the
-// request retries once without access_key so feed/fallback stays unbroken.
+// feed (GET /x/v2/feed/index), attaching the active access_key (derived from the
+// Web login when missing) and account/device cookies. If an attached access_key
+// is rejected as expired or invalid, only the App token is cleared (Web cookies
+// remain intact) and the request retries once with a newly derived token, or
+// without one, so feed/fallback stays unbroken.
 func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video, error) {
 	cookie := c.cookieHeader(ctx)
-	accessKey := c.appAccessKey()
+	accessKey := c.ensureAppToken(ctx)
 	nowSec := c.now().Unix()
 	idxVal := int64(idx)
 	if idxVal <= 0 {
@@ -110,7 +111,7 @@ func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video,
 			"appkey":   appFeedKey,
 			"build":    "8000300",
 			"c_locale": "zh_CN",
-			"column":   "2",
+			"column":   "1", // single-column large cards carry the UP avatar; two-column small ones don't
 			"flush":    flush,
 			"fnval":    "464",
 			"fnver":    "0",
@@ -184,9 +185,9 @@ func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video,
 		}
 		if env.Code != 0 && accessKey != "" && !tokenRetried && isAppTokenInvalidCode(env.Code) {
 			c.clearAppToken(accessKey)
-			accessKey = ""
+			accessKey = c.ensureAppToken(ctx)
 			tokenRetried = true
-			endpoint = buildEndpoint("")
+			endpoint = buildEndpoint(accessKey)
 			attempt--
 			continue
 		}

@@ -118,9 +118,10 @@ func TestAppRecommendSigningCookiesAndParsing(t *testing.T) {
 	defer srv.Close()
 
 	c := New(Config{
-		BaseURL:    srv.URL,
-		AppBaseURL: srv.URL,
-		HTTPClient: srv.Client(),
+		BaseURL:     srv.URL,
+		AppBaseURL:  srv.URL,
+		PassportURL: srv.URL,
+		HTTPClient:  srv.Client(),
 	})
 	c.nowFn = func() time.Time { return time.Unix(1735689600, 0) }
 	c.SetSession(Session{
@@ -154,7 +155,7 @@ func TestAppRecommendSigningCookiesAndParsing(t *testing.T) {
 	for _, wantParam := range []string{
 		"appkey=1d8b6e7d45233436",
 		"build=8000300",
-		"column=2",
+		"column=1",
 		"fnval=464",
 		"mobi_app=android",
 		"platform=android",

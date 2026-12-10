@@ -118,7 +118,7 @@ func newMP4Split(r *proxyRoute, head []byte, total int64, openRange func(ctx con
 // Only fast-start, non-fragmented files with one video and one AAC track
 // are split. The original head and the offsets of all MP4 samples stay valid.
 func mp4AudioTrackPatch(head []byte, total uint64) (bytePatch, bool) {
-	moov, _ := mp4ProgressiveMoov(head, total, nil)
+	moov, _ := mp4ProgressiveMoov(head, total, nil, 0)
 	children, err := parseBoxes(moov.payload(head, 0), moov.payloadOffset())
 	if err != nil {
 		return bytePatch{}, false
@@ -165,13 +165,14 @@ func mp4AudioTrackPatch(head []byte, total uint64) (bytePatch, bool) {
 }
 
 // mp4ProgressiveMoov finds a moov before mdat. During preflight rest starts
-// just after head, allowing a larger index to be read on the same response.
-func mp4ProgressiveMoov(head []byte, total uint64, rest io.Reader) (mp4Box, []byte) {
+// just after head, allowing a larger index to be read on the same response,
+// up to reach bytes into the file: a moov past it is not read at all.
+func mp4ProgressiveMoov(head []byte, total uint64, rest io.Reader, reach uint64) (mp4Box, []byte) {
 	ensure := func(end uint64) bool {
 		if end <= uint64(len(head)) {
 			return true
 		}
-		if rest == nil || end > min(total, mp4SplitMaxHead) {
+		if rest == nil || end > min(total, mp4SplitMaxHead, reach) {
 			return false
 		}
 		start := len(head)

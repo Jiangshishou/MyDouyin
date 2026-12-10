@@ -753,6 +753,7 @@ type Service interface {
 	Related(ctx context.Context, bvid string) ([]Video, error)
 	PlayURL(ctx context.Context, bvid string, cid int64, qn int) (Playback, error)
 	Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, error)
+	VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error)
 	Comments(ctx context.Context, aid int64, offset string, sortMode int) (CommentPage, error)
 	Replies(ctx context.Context, aid, rootRPID int64, page int) (CommentPage, error)
 	FetchImage(ctx context.Context, rawURL string) ([]byte, error)

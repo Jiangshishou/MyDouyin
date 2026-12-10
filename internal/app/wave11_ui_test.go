@@ -107,9 +107,10 @@ func TestWave11TheaterNoWhiteRoundedCorners(t *testing.T) {
 	})
 }
 
-// #426: Clear-screen mode on VOD renders a subtle pass-through bottom progress
-// bar while full controls are faded out, cross-fades cleanly when controls
-// reveal, and stays hidden for non-clear, live, album, or zero-duration videos.
+// #426, #335: a VOD renders a subtle pass-through bottom progress bar while
+// full controls are faded out, 清屏 or not, as bilibili.com's, cross-fades
+// cleanly when controls reveal, and stays hidden for live, album, or
+// zero-duration videos.
 func TestWave11ClearScreenMiniProgressBar(t *testing.T) {
 	p := stub("推荐", 1)
 	s := p.list[0]
@@ -126,7 +127,7 @@ func TestWave11ClearScreenMiniProgressBar(t *testing.T) {
 		tt.Frame()
 	}
 
-	// Non-clear mode: hiding controls does NOT show the clear-screen mini progress bar.
+	// Non-clear mode: hiding controls shows the mini progress bar too.
 	tt.Frame()
 	bar, ok := tt.Find("进度")
 	if !ok {
@@ -138,11 +139,11 @@ func TestWave11ClearScreenMiniProgressBar(t *testing.T) {
 	if _, ok := tt.Find("进度"); ok {
 		t.Fatal("controls did not hide in non-clear mode")
 	}
-	if _, ok := tt.Find("迷你进度条"); ok {
-		t.Fatal("clear-screen mini progress bar should not show when a.clear is false")
+	if _, ok := tt.Find("迷你进度条"); !ok {
+		t.Fatal("mini progress bar should show once the controls hide, without 清屏")
 	}
 
-	// Enable clear-screen mode: with controls hidden, subtle 2.5 DIP mini progress bar renders at bottom edge.
+	// Enable clear-screen mode: with controls hidden, the 3 DIP mini progress bar stays at the bottom edge.
 	a.setClear(true)
 	settle(300 * time.Millisecond)
 	if _, ok := tt.Find("进度"); ok {
@@ -153,7 +154,7 @@ func TestWave11ClearScreenMiniProgressBar(t *testing.T) {
 		t.Fatal("expected clear-screen mini progress bar when controls are faded")
 	}
 	if mini.H < 2 || mini.H > 3 {
-		t.Fatalf("unexpected mini progress bar height: %v (want ~2.5)", mini.H)
+		t.Fatalf("unexpected mini progress bar height: %v (want 3)", mini.H)
 	}
 
 	// Verify rendered pixels: played left portion (at 50%) is visibly brighter than unplayed right portion.

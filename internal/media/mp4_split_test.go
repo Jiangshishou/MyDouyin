@@ -428,6 +428,66 @@ func TestMP4SplitSlowStreamSurvivesPastIdleTimeout(t *testing.T) {
 	}
 }
 
+// A moov the link cannot bring before the preflight's deadline is not waited
+// for: the video plays unsplit at once, on the connection its head came on,
+// instead of after the whole deadline on a new one (#522).
+func TestMP4SplitSkipsMoovTheLinkCannotBringInTime(t *testing.T) {
+	oldMax := vodPreflightMax
+	vodPreflightMax = 2 * time.Second
+	t.Cleanup(func() { vodPreflightMax = oldMax })
+
+	small, _ := mp4SplitFixture("mp4a", false, 6)
+	ftypEnd := int(binary.BigEndian.Uint32(small))
+	moovEnd := ftypEnd + int(binary.BigEndian.Uint32(small[ftypEnd:]))
+	moov := append(bytes.Clone(small[ftypEnd:moovEnd]), buildMP4Box("free", make([]byte, 1<<20))...)
+	binary.BigEndian.PutUint32(moov, uint32(len(moov)))
+	data := append(append(bytes.Clone(small[:ftypEnd]), moov...), small[moovEnd:]...)
+
+	// 256 KiB/s: the head comes in a second, the 1 MiB moov would take four more.
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, _, ok := parseSingleByteRange(r.Header.Get("Range"), int64(len(data)))
+		if !ok {
+			http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		const chunk = 16 << 10
+		for pos := start; pos <= end; pos += chunk {
+			if _, err := w.Write(data[pos:min(pos+chunk, end+1)]); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			time.Sleep(chunk * time.Second / (256 << 10))
+		}
+	}))
+	defer cdn.Close()
+
+	old := splitAudioSupported
+	splitAudioSupported = true
+	defer func() { splitAudioSupported = old }()
+	proxy := &streamProxy{routes: make(map[string]*proxyRoute), client: cdn.Client()}
+	t0 := time.Now()
+	proxyURL, release, err := proxy.registerOptions(t.Context(), cdn.URL+"/stream.mp4", StreamOptions{SplitMP4Audio: true}, true)
+	took := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	route := proxy.routeOf(proxyURL)
+	if took >= vodPreflightMax {
+		t.Fatalf("preflight took %v, the whole deadline, for a moov it could not read", took)
+	}
+	if route.mp4 != nil {
+		t.Fatal("split a file whose moov was not read")
+	}
+	if route.headRest == nil {
+		t.Fatal("dropped the connection the video was coming on")
+	}
+}
+
 func openMP4SplitTestRoute(t *testing.T, cdn *httptest.Server) (string, *proxyRoute) {
 	t.Helper()
 	old := splitAudioSupported

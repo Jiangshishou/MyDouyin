@@ -12,13 +12,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// #330: in 清屏, auto-next to the next episode brings neither the bar nor
-// the title strip back; without it the bar still shows for the new episode.
-// #357: 全屏 keeps the next episode picture-only too, auto-next or 下一集.
+// #330, #357, #524: with the pointer resting on the picture, neither auto-next
+// nor 上一集 brings the hidden bar back, in the window, 清屏, 网页全屏 and
+// 全屏 alike; moving the pointer still does.
 func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ clear, full bool }{{false, false}, {true, false}, {false, true}} {
-		clear, quiet := tc.clear, tc.clear || tc.full
+	for _, tc := range []struct{ clear, theater, full bool }{{}, {clear: true}, {theater: true}, {full: true}} {
 		svc := &playerStubHGService{
 			resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 				return hg.Playback{EpisodeID: epID, Duration: time.Minute, ExpiresAt: time.Now().Add(10 * time.Minute),
@@ -27,12 +26,15 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		}
 		a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
 		a.switchMode(modeHongguo)
-		a.setClear(clear)
+		a.setClear(tc.clear)
+		a.theater = tc.theater
 		a.setFullScreen(tc.full)
 		tt.Frame()
 		a.hgOpenPlayer(hg.Series{ID: "ser-clear", Title: "沉浸连播剧", EpisodeCount: 2},
 			[]hg.Episode{{ID: "ep-1", Index: 1, Duration: time.Minute}, {ID: "ep-2", Index: 2, Duration: time.Minute}}, 0)
 		waitUntil(t, a, tt, "ep-1 ready", func() bool { return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading })
+		tt.Move(400, 300)
+		tt.Frame()
 		tt.Advance(controlsHideAfter + 500*time.Millisecond)
 		tt.Frame()
 		tt.Advance(250 * time.Millisecond)
@@ -60,14 +62,8 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		if a.hg.player.epIdx != 1 {
 			t.Fatalf("%+v: did not auto-advance to ep-2", tc)
 		}
-		if quiet && barShown {
+		if barShown {
 			t.Fatalf("%+v: auto-next popped the controls up", tc)
-		}
-		if !quiet && !barShown {
-			t.Fatal("without 清屏 or 全屏 the new episode no longer shows the controls")
-		}
-		if !tc.full {
-			continue
 		}
 		a.hg.player.lastNav = time.Time{}
 		a.hgStepEpisode(-1)
@@ -79,7 +75,12 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		})
 		tt.Frame()
 		if _, ok := tt.Find("进度"); ok || barShown {
-			t.Fatal("全屏: switching episode popped the controls up")
+			t.Fatalf("%+v: switching episode popped the controls up", tc)
+		}
+		tt.Move(420, 310)
+		tt.Frame()
+		if _, ok := tt.Find("进度"); !ok {
+			t.Fatalf("%+v: moving the pointer no longer wakes the controls", tc)
 		}
 	}
 }

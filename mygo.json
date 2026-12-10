@@ -1,7 +1,7 @@
 {
   "name": "MyDouyin",
   "identifier": "dev.margbug.mydouyin",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "out": "build.noindex",
   "macos": {
     "minimumSystemVersion": "13.0"

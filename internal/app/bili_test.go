@@ -42,6 +42,7 @@ type stubBiliService struct {
 	repliesFn      func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
 	resolveFn      func(ctx context.Context, rawURL string) (string, error)
 	fetchImageFn   func(url string) ([]byte, error)
+	videoShotFn    func(bvid string, cid int64) (*media.Frames, error)
 
 	// Phase 2 auth, subtitles/chapters, and interaction hooks
 	loggedIn        bool
@@ -221,6 +222,16 @@ func (s *stubBiliService) PlayURL(ctx context.Context, bvid string, cid int64, q
 		Duration:     3 * time.Minute,
 		MediaHeaders: map[string]string{"Referer": "https://www.bilibili.com/", "User-Agent": bili.DefaultUA},
 	}, nil
+}
+
+func (s *stubBiliService) VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error) {
+	s.mu.Lock()
+	fn := s.videoShotFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(bvid, cid)
+	}
+	return nil, nil
 }
 
 func (s *stubBiliService) Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error) {

@@ -16,8 +16,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -326,6 +328,23 @@ var (
 	dashInitMax       = 45 * time.Second
 )
 
+// preflightReach is how far into a file the preflight can read before its
+// deadline, at the rate the file's start came in: head bytes in took. A moov
+// past it would spend the whole deadline to be dropped, and with it the
+// connection that goes on with the video: a 29-minute video's 1.9 MB moov
+// on a 60 KB/s hotspot waited 20 s for nothing (#522).
+func preflightReach(ctx context.Context, head int, took time.Duration) uint64 {
+	deadline, ok := ctx.Deadline()
+	if !ok || took <= 0 {
+		return math.MaxUint64
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return uint64(head)
+	}
+	return uint64(head) + uint64(min(float64(head)*left.Seconds()/took.Seconds(), 1<<40))
+}
+
 func (r *proxyRoute) currentSource() string {
 	r.mu.Lock()
 	s := r.source
@@ -613,7 +632,10 @@ func isRetryableUpstreamStatus(code int) bool {
 // once it waited upstreamIdle for bytes. Idempotent GET/HEAD requests with no
 // body retry up to proxyRetryMax times on transient network errors or
 // 502/503/504 while req.Context() remains active, and fast-fail / avoid
-// cross-host redirect targets that time out or fail to connect.
+// cross-host redirect targets that fail to connect or go redirectHopTimeout
+// without progress. Each step of the hop (DNS, connect, TLS, request) has
+// the whole of it, so a live target on a slow link is waited for while a
+// dead one still fails in redirectHopTimeout (#522).
 func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 	idempotent := req.Body == nil && (req.Method == http.MethodGet || req.Method == http.MethodHead)
 	maxNetAttempts := 1
@@ -632,12 +654,25 @@ func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 		var (
 			hopMu          sync.Mutex
 			hopTimer       *time.Timer
+			hopProgressAt  time.Time
 			headersDone    bool
 			hopTimedOut    bool
 			redirectedHost string
 		)
-		reqClient := client
+		reqClient, reqCtx := client, ctx
 		if idempotent {
+			progress := func() {
+				hopMu.Lock()
+				hopProgressAt = time.Now()
+				hopMu.Unlock()
+			}
+			reqCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				DNSDone:           func(httptrace.DNSDoneInfo) { progress() },
+				ConnectDone:       func(string, string, error) { progress() },
+				TLSHandshakeStart: progress,
+				TLSHandshakeDone:  func(tls.ConnectionState, error) { progress() },
+				WroteRequest:      func(httptrace.WroteRequestInfo) { progress() },
+			})
 			c := *client
 			origCheck := client.CheckRedirect
 			c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -661,14 +696,22 @@ func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 						hopTimer.Stop()
 					}
 					if redirectHopTimeout > 0 && !headersDone {
-						hopTimer = time.AfterFunc(redirectHopTimeout, func() {
+						hopProgressAt = time.Now()
+						var timer *time.Timer
+						timer = time.AfterFunc(redirectHopTimeout, func() {
 							hopMu.Lock()
-							if !headersDone {
-								hopTimedOut = true
-								cancel()
+							defer hopMu.Unlock()
+							if headersDone {
+								return
 							}
-							hopMu.Unlock()
+							if wait := redirectHopTimeout - time.Since(hopProgressAt); wait > 0 {
+								timer.Reset(wait)
+								return
+							}
+							hopTimedOut = true
+							cancel()
 						})
+						hopTimer = timer
 					}
 					hopMu.Unlock()
 				}
@@ -677,7 +720,7 @@ func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 			reqClient = &c
 		}
 
-		resp, err := reqClient.Do(req.Clone(ctx))
+		resp, err := reqClient.Do(req.Clone(reqCtx))
 
 		hopMu.Lock()
 		headersDone = true
@@ -1585,7 +1628,9 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 					probeDL.bump()
 					route.noteBytes(n)
 				}}
+				headFrom := time.Now()
 				head, rerr := io.ReadAll(io.LimitReader(headReader, vodHeadCacheSize))
+				headTook := time.Since(headFrom)
 				if rerr == nil && len(head) > 0 && hasTotal && total > 0 {
 					if shouldNormalizeMP4MIME(source, ct, ext, head) {
 						ct = "video/mp4"
@@ -1593,7 +1638,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 						tryMP4Split = canMP4Split
 					}
 					if tryMP4Split {
-						_, head = mp4ProgressiveMoov(head, uint64(total), headReader)
+						_, head = mp4ProgressiveMoov(head, uint64(total), headReader, preflightReach(probeCtx, len(head), headTook))
 					}
 					route.headData = head
 					route.headTotal = total
@@ -2570,7 +2615,8 @@ func (p *streamProxy) serveVODCached(
 				*counter += int64(n)
 			}
 			if err != nil {
-				return false
+				// A body may hand back its last bytes with io.EOF.
+				return *pos > limitEnd
 			}
 		}
 		return true

@@ -623,6 +623,9 @@ func populateWatchFromPlayer(sess *WatchSession, playerResp map[string]any) {
 	}
 	sess.Subtitles = parseCaptions(playerResp)
 	sess.Loudness = audioConfigLoudness(asMap(getPath(playerResp, "playerConfig", "audioConfig")))
+	// 160×90 frames, as Bilibili's: the level below is too small to read, the one above 3×3 a sheet.
+	sess.Frames = media.StoryboardFrames(asString(getPath(playerResp, "storyboards", "playerStoryboardSpecRenderer", "spec")),
+		time.Duration(durSec)*time.Second, 160)
 }
 
 // audioConfigLoudness reads a track's loudness from playerConfig.audioConfig,

@@ -1008,6 +1008,7 @@ func (a *app) biliLoadSpaceProfile(sp *biliSpaceState, p *biliPage) {
 			}
 			sp.profileLoaded = true
 			sp.profile = prof
+			biliFillSpaceAvatars(sp)
 			if prof.Name != "" {
 				sp.fallbackName = prof.Name
 				if p != nil {
@@ -1016,6 +1017,20 @@ func (a *app) biliLoadSpaceProfile(sp *biliSpaceState, p *biliPage) {
 			}
 		})
 	}()
+}
+
+// biliFillSpaceAvatars gives the UP's own uploads the space profile's avatar,
+// which the space archive APIs leave out.
+func biliFillSpaceAvatars(sp *biliSpaceState) {
+	face := sp.profile.Avatar
+	if face == "" || sp.videos == nil {
+		return
+	}
+	for i := range sp.videos.items {
+		if o := &sp.videos.items[i].Owner; o.Avatar == "" && o.MID == sp.mid {
+			o.Avatar = face
+		}
+	}
 }
 
 func (a *app) biliLoadSpaceVideos(sp *biliSpaceState, reset bool) {
@@ -1051,6 +1066,7 @@ func (a *app) biliLoadSpaceVideos(sp *biliSpaceState, reset bool) {
 			l.loaded = true
 			l.err = ""
 			l.appendUnique(items)
+			biliFillSpaceAvatars(sp)
 			l.page = reqPage + 1
 			l.hasMore = hasMore
 			sp.guestFallback = guestFB

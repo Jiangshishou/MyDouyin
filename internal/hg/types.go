@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"douyin/internal/media"
 )
 
 type ReleaseStatus uint8
@@ -180,6 +182,8 @@ type Playback struct {
 	AudioBackupURL  string
 	AudioInitRange  string
 	AudioIndexRange string
+
+	Frames *media.Frames // the seek preview's frames (big_thumbs), if the model gave them
 }
 
 type Danmaku struct {

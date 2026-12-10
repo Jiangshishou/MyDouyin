@@ -78,6 +78,10 @@ type Client struct {
 	buvidMu   sync.Mutex
 	wbiMu     sync.Mutex
 
+	appAuthMu  sync.Mutex // one Web-to-App token exchange at a time
+	appAuthMID string     // account of the last exchange attempt
+	appAuthAt  time.Time
+
 	// Test hooks.
 	nowFn     func() time.Time
 	backoffFn func(ctx context.Context, attempt int) error
@@ -843,6 +847,34 @@ func (c *Client) videoTags(ctx context.Context, bvid, ref string) []string {
 		}
 	}
 	return out
+}
+
+// VideoShot fetches the frames bilibili.com shows over the progress bar
+// where the pointer is (/x/player/videoshot); nil when the video has none.
+func (c *Client) VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error) {
+	params := map[string]string{"bvid": strings.TrimSpace(bvid), "index": "1"}
+	if cid > 0 {
+		params["cid"] = strconv.FormatInt(cid, 10)
+	}
+	data, _, err := c.getAPI(ctx, "/x/player/videoshot", params, false, defaultReferer)
+	if err != nil {
+		return nil, err
+	}
+	var shot struct {
+		Images []string `json:"image"`
+		Cols   int      `json:"img_x_len"`
+		Rows   int      `json:"img_y_len"`
+		W      int      `json:"img_x_size"`
+		H      int      `json:"img_y_size"`
+		Index  []int64  `json:"index"`
+	}
+	if err := json.Unmarshal(data, &shot); err != nil {
+		return nil, err
+	}
+	for i, u := range shot.Images {
+		shot.Images[i] = NormalizeImageURL(u)
+	}
+	return media.VideoshotFrames(shot.Images, shot.Cols, shot.Rows, shot.W, shot.H, shot.Index), nil
 }
 
 // Related fetches related recommendations for a video.

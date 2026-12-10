@@ -369,13 +369,6 @@ func (yp *ytPlayer) isLive() bool {
 	return yp.video.IsLive || yp.detail.IsLive || (yp.session != nil && yp.session.IsLive)
 }
 
-func (yp *ytPlayer) stageKey() string {
-	if yp == nil {
-		return ""
-	}
-	return yp.video.ID
-}
-
 func (yp *ytPlayer) aiSubKey() string {
 	if yp == nil || yp.video.ID == "" {
 		return ""
@@ -1563,9 +1556,9 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && yp.hud.overlayHovered
-		pinned := yp.paused || yp.dragging || yp.loading || yp.errMsg != "" ||
+		pinned := yp.paused || yp.dragging || yp.errMsg != "" ||
 			yp.qualityOpen || yp.speedOpen || yp.volumeOpen || yp.subtitleOpen || yp.audioOpen || overBar || overOverlay
-		wantControls, hideIn := yp.hud.want(yp.stageKey(), now, px, py, over, pinned)
+		wantControls, hideIn := yp.hud.want(now, px, py, over, pinned)
 		if hideIn > 0 {
 			c.After(hideIn)
 		}
@@ -1714,6 +1707,9 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 			}
 			a.ytControlsBar(c, yp, at, dur, alpha)
 		}
+		if !a.clear && yp.pl.vp != nil {
+			a.miniProgress(c, "yt-mini-progress", yp.at, dur, !yp.paused, alpha, pal.accent)
+		}
 		yp.hud.overlayHovered = a.ytStagePopovers(c, yp)
 		a.boostBadge(c)
 		a.stageIndicator(c)
@@ -1778,6 +1774,22 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 					}
 				}
 				ui.Box(c).Absolute().Left(max(0, fillW-6)).Top(1).Size(12, 12).Radius(6).Background(white)
+			}
+			if px, _, over := bar.PointerPosition(); (over || yp.dragging) && dur > 0 && w > 0 {
+				pointer := min(1, max(0, px/w))
+				if yp.dragging {
+					pointer = yp.dragAt
+				}
+				hoverAt := time.Duration(float64(dur) * float64(pointer))
+				text := formatClock(hoverAt)
+				if ch := ytCurrentChapter(yp.detail.Chapters, int(hoverAt.Seconds())); ch != "" {
+					text += " · " + ch
+				}
+				var fr *media.Frames
+				if yp.session != nil && !a.pipOn {
+					fr = yp.session.Frames
+				}
+				seekTip(c, a.yt.img, fr, w, pointer, hoverAt, text)
 			}
 		})
 
