@@ -13,9 +13,10 @@ import (
 type TranslateMode string
 
 const (
-	TranslateFree TranslateMode = ""    // built-in free fallback chain (default)
-	TranslateLLM  TranslateMode = "llm" // user-configured OpenAI-compatible chat completions
-	TranslateOff  TranslateMode = "off" // transcription only, no translation
+	TranslateFree     TranslateMode = ""         // built-in free fallback chain (default)
+	TranslateLLM      TranslateMode = "llm"      // user-configured OpenAI-compatible chat completions
+	TranslateReadFrog TranslateMode = "readfrog" // Read Frog account hosted AI models
+	TranslateOff      TranslateMode = "off"      // transcription only, no translation
 )
 
 // Config holds user-supplied ASR and optional LLM translation settings.
@@ -34,6 +35,10 @@ type Config struct {
 	LLMBaseURL string `json:"llmBaseUrl,omitempty"`
 	LLMAPIKey  string `json:"llmApiKey,omitempty"`
 	LLMModel   string `json:"llmModel,omitempty"`
+
+	ReadFrogModel  string `json:"readFrogModel,omitempty"`
+	ReadFrogToken  string `json:"-"` // hydrated from readfrog-session.json at runtime
+	ReadFrogAPIURL string `json:"-"` // optional override for tests
 }
 
 // Preset prefills common BaseURL and Model fields in Settings without
@@ -76,19 +81,22 @@ var Presets = []Preset{
 // Normalized returns a trimmed copy with defaults applied.
 func (c Config) Normalized() Config {
 	out := Config{
-		BaseURL:       strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
-		APIKey:        strings.TrimSpace(c.APIKey),
-		Model:         strings.TrimSpace(c.Model),
-		Language:      strings.TrimSpace(c.Language),
-		TranslateMode: c.TranslateMode,
-		TargetLang:    strings.TrimSpace(c.TargetLang),
-		Bilingual:     c.Bilingual,
-		LLMBaseURL:    strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
-		LLMAPIKey:     strings.TrimSpace(c.LLMAPIKey),
-		LLMModel:      strings.TrimSpace(c.LLMModel),
+		BaseURL:        strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
+		APIKey:         strings.TrimSpace(c.APIKey),
+		Model:          strings.TrimSpace(c.Model),
+		Language:       strings.TrimSpace(c.Language),
+		TranslateMode:  c.TranslateMode,
+		TargetLang:     strings.TrimSpace(c.TargetLang),
+		Bilingual:      c.Bilingual,
+		LLMBaseURL:     strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
+		LLMAPIKey:      strings.TrimSpace(c.LLMAPIKey),
+		LLMModel:       strings.TrimSpace(c.LLMModel),
+		ReadFrogModel:  strings.TrimSpace(c.ReadFrogModel),
+		ReadFrogToken:  strings.TrimSpace(c.ReadFrogToken),
+		ReadFrogAPIURL: strings.TrimRight(strings.TrimSpace(c.ReadFrogAPIURL), "/"),
 	}
 	switch out.TranslateMode {
-	case TranslateFree, TranslateLLM, TranslateOff:
+	case TranslateFree, TranslateLLM, TranslateReadFrog, TranslateOff:
 	default:
 		out.TranslateMode = TranslateFree
 	}
@@ -109,7 +117,8 @@ func (c Config) IsZero() bool {
 		!c.Bilingual &&
 		strings.TrimSpace(c.LLMBaseURL) == "" &&
 		strings.TrimSpace(c.LLMAPIKey) == "" &&
-		strings.TrimSpace(c.LLMModel) == ""
+		strings.TrimSpace(c.LLMModel) == "" &&
+		strings.TrimSpace(c.ReadFrogModel) == ""
 }
 
 // Validate checks boundary invariants on user-entered URLs and required fields.
@@ -131,6 +140,9 @@ func (c Config) Validate() error {
 		if n.LLMModel == "" {
 			return errors.New("请填写自定义 AI 翻译模型名")
 		}
+	}
+	if n.TranslateMode == TranslateReadFrog && n.ReadFrogToken == "" {
+		return errors.New("请先登录 Read Frog 账号")
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
+	"douyin/internal/readfrog"
 )
 
 type subtitleAudio interface {
@@ -54,11 +55,25 @@ func (subtitleEngine) TestConfig(ctx context.Context, cfg Config) (string, error
 	if err != nil {
 		return "", err
 	}
-	if cfg.TranslateMode == TranslateLLM {
+	switch cfg.TranslateMode {
+	case TranslateLLM:
 		if _, err := translateLLM(ctx, client, cfg, nil, []string{"Hello."}); err != nil {
 			return "", err
 		}
 		return "语音识别和 AI 翻译接口连接成功", nil
+	case TranslateReadFrog:
+		rf := readfrog.NewClient(cfg.ReadFrogAPIURL, cfg.ReadFrogToken, client)
+		if _, err := rf.GetSession(ctx); err != nil {
+			return "", err
+		}
+		st, err := rf.HostedStatus(ctx)
+		if err != nil {
+			return "", err
+		}
+		if !st.VideoSubtitles.Normal.Available && !st.VideoSubtitles.Advance.Available {
+			return "", errors.New("Read Frog 账号已登录，但当前视频字幕翻译额度不可用")
+		}
+		return "语音识别和 Read Frog 翻译接口连接成功", nil
 	}
 	return "语音识别接口连接成功", nil
 }

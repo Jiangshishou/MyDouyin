@@ -33,6 +33,7 @@ var aiSubTranslateChoices = []struct {
 	mode  aisub.TranslateMode
 }{
 	{label: "内置免费翻译", mode: aisub.TranslateFree},
+	{label: "Read Frog 账号翻译", mode: aisub.TranslateReadFrog},
 	{label: "自定义 AI 翻译", mode: aisub.TranslateLLM},
 	{label: "仅转写不翻译", mode: aisub.TranslateOff},
 }
@@ -101,6 +102,7 @@ func (a *app) closeAISubSession() {
 
 func (a *app) setAISubEnabled(on bool, currentKey string) {
 	if on {
+		a.rfSyncAISubFields()
 		if err := a.aiSub.cfg.Validate(); err != nil {
 			a.toast = "请先配置 AI 字幕：" + err.Error()
 			a.openAISubSettings()
@@ -122,6 +124,7 @@ func (a *app) testAISubConfig() {
 	if a.aiSub.testBusy {
 		return
 	}
+	a.rfSyncAISubFields()
 	cfg := a.aiSub.cfg.Normalized()
 	if err := cfg.Validate(); err != nil {
 		a.aiSub.testOK = false
@@ -293,6 +296,7 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 			textField("aisub-llm-model", &a.aiSub.llmModelBox, &a.aiSub.cfg.LLMModel, "gpt-4o-mini", "AI 翻译模型名", false, nil)
 		})
 	}
+	a.readFrogSettingsRows(c, row)
 }
 
 func (a *app) aiSubTestSummary() string {
@@ -360,6 +364,8 @@ func (a *app) syncAndDrawAISubtitle(c *ui.Context, keyPrefix string, src aisub.S
 	}
 
 	cfg := a.aiSub.cfg.Normalized()
+	cfg.ReadFrogToken = strings.TrimSpace(a.rf.session.SessionToken)
+	cfg.ReadFrogModel = strings.TrimSpace(a.rf.session.SelectedModel)
 	if !cfg.Ready() {
 		a.aiSub.on = false
 		a.closeAISubSession()

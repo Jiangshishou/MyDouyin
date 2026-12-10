@@ -717,6 +717,7 @@ type app struct {
 	subtitleLang         string
 	subtitleOpen         bool
 	aiSub                aiSubState
+	rf                   readFrogState
 	fetchSubtitle        func(string) ([]tiktok.SubtitleCue, error)
 	translateCues        func([]tiktok.SubtitleCue, string) ([]tiktok.SubtitleCue, error)
 	translateText        func(string, string) (string, error)
@@ -5086,6 +5087,7 @@ func Run() error {
 	a.ytWeb.a = a
 	c.SetWeb(&a.web)
 	a.loadSettings(settingsFile())
+	a.initReadFrog()
 	if applySoftwareRenderEnv(runtime.GOOS, a.softwareRender) {
 		log.Print("douyin: software UI rendering enabled (MYGO_GPU=0)")
 	}
@@ -5188,6 +5190,7 @@ func Run() error {
 			a.liveClose()
 			a.xmClose()
 			a.pluginsClose()
+			a.closeReadFrog()
 			a.stopCompanion()
 			a.keepWatched()
 			if a.hub != nil {

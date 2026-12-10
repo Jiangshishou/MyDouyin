@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"douyin/internal/readfrog"
 	"douyin/internal/yt"
 
 	"golang.org/x/text/language"
@@ -47,9 +48,13 @@ func (t translator) translate(ctx context.Context, cues []Cue, preceding []strin
 	}
 	var values []string
 	var err error
-	if t.cfg.TranslateMode == TranslateLLM {
+	switch t.cfg.TranslateMode {
+	case TranslateLLM:
 		values, err = translateLLM(ctx, t.http, t.cfg, preceding, lines)
-	} else {
+	case TranslateReadFrog:
+		rf := readfrog.NewClient(t.cfg.ReadFrogAPIURL, t.cfg.ReadFrogToken, t.http)
+		values, err = rf.TranslateLines(ctx, t.cfg.TargetLang, t.cfg.ReadFrogModel, preceding, lines)
+	default:
 		in := make([]yt.SubtitleCue, len(lines))
 		for i, text := range lines {
 			in[i].Text = text

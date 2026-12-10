@@ -252,6 +252,52 @@ func TestVODLookAheadSkipsSilenceCancelsSeekAndReusesCues(t *testing.T) {
 	}
 }
 
+func TestReadFrogConfigAndTranslate(t *testing.T) {
+	cfgNoToken := Config{BaseURL: "http://127.0.0.1:8080/v1", TranslateMode: TranslateReadFrog}.Normalized()
+	if err := cfgNoToken.Validate(); err == nil || !strings.Contains(err.Error(), "Read Frog") {
+		t.Fatalf("expected Read Frog login error, got %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/asr/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"whisper-1"}]}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer rf_tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/identity/get-session":
+			_, _ = w.Write([]byte(`{"session":{"expiresAt":"2026-12-31T00:00:00Z"},"user":{"id":"u1","name":"Frog","email":"f@example.com"}}`))
+		case "/api/rpc/hostedAi/status":
+			_, _ = w.Write([]byte(`{"json":{"featureStatus":{"videoSubtitles":{"normal":{"accessAllowed":true,"available":true}}},"models":[{"id":"gpt-6-luna","name":"GPT-6 Luna","tier":"normal","available":true}]}}`))
+		case "/api/rpc/hostedAi/videoSubtitles/streamText":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: message\ndata: {\"json\":{\"type\":\"text-delta\",\"text\":\"[\\\"你好\\\"]\"}}\n\n")
+			fmt.Fprint(w, "event: message\ndata: {\"json\":{\"type\":\"finish\"}}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		BaseURL:        srv.URL + "/asr",
+		TranslateMode:  TranslateReadFrog,
+		ReadFrogModel:  "gpt-6-luna",
+		ReadFrogToken:  "rf_tok",
+		ReadFrogAPIURL: srv.URL,
+	}.Normalized()
+	if msg, err := NewEngine().TestConfig(t.Context(), cfg); err != nil || !strings.Contains(msg, "Read Frog") {
+		t.Fatalf("TestConfig = %q, %v", msg, err)
+	}
+	values, err := (translator{cfg: cfg, http: srv.Client()}).translate(t.Context(), []Cue{{Text: "Hello"}, {Text: "已经是中文"}}, nil, "English")
+	if err != nil || len(values) != 2 || values[0] != "你好" || values[1] != "" {
+		t.Fatalf("Read Frog translate = %#v, %v", values, err)
+	}
+}
+
 func waitForSubtitle(t *testing.T, ctx context.Context, ready func() bool) {
 	t.Helper()
 	ticker := time.NewTicker(5 * time.Millisecond)

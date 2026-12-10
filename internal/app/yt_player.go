@@ -340,6 +340,12 @@ type ytPlayer struct {
 	subLoading   bool
 	subGen       int
 
+	rfActive  bool
+	rfLoading bool
+	rfStatus  string
+	rfErr     string
+	rfCancel  context.CancelFunc
+
 	// Interactions
 	likeBusy  bool
 	subBusy   bool
@@ -453,6 +459,10 @@ func (yp *ytPlayer) releasePlayer() {
 	if yp.cancel != nil {
 		yp.cancel()
 		yp.cancel = nil
+	}
+	if yp.rfCancel != nil {
+		yp.rfCancel()
+		yp.rfCancel = nil
 	}
 	yp.pl.close()
 	yp.pl = players{}
@@ -823,6 +833,8 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				if idx >= 0 {
 					a.ytSelectSubtitle(yp, idx)
 				}
+			} else if !a.subtitlesOff && len(ws.Subtitles) == 0 && !yp.isLive() && a.rfCanUseCloudTranscribe() && !yp.rfActive {
+				a.rfTranscribeYT(yp)
 			}
 		})
 
@@ -1162,6 +1174,7 @@ func (a *app) ytSelectSubtitle(yp *ytPlayer, idx int) {
 		return
 	}
 	yp.subtitleOpen = false
+	a.rfStopYTSession(yp)
 	if idx < 0 || idx >= len(yp.subtitles) {
 		yp.activeSubIdx = -1
 		yp.subCues = nil
@@ -1197,7 +1210,14 @@ func (a *app) ytSelectSubtitle(yp *ytPlayer, idx int) {
 			return
 		}
 		tctx, tcancel := context.WithTimeout(context.Background(), 45*time.Second)
-		translated, terr := svc.TranslateSubtitles(tctx, cues, targetLang)
+		var translated []yt.SubtitleCue
+		var terr error
+		if a.rf.subTranslate && a.rfCanUseHostedTranslate() {
+			translated, terr = a.rfTranslateYTCues(tctx, cues, targetLang)
+		}
+		if len(translated) == 0 || terr != nil {
+			translated, terr = svc.TranslateSubtitles(tctx, cues, targetLang)
+		}
 		tcancel()
 		if terr != nil {
 			return
@@ -1532,8 +1552,11 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		if alpha > 0.05 {
 			bottomOffset = 74
 		}
-		hasNative := !a.subtitlesOff && yp.activeSubIdx >= 0 && len(yp.subCues) > 0
+		hasNative := !a.subtitlesOff && (yp.activeSubIdx >= 0 || yp.rfActive) && len(yp.subCues) > 0
 		if !a.syncAndDrawAISubtitle(c, "yt", yp.aiSubSource(), at, yp.paused, hasNative, bottomOffset, bounds.H) {
+			if !a.clear && yp.rfActive && yp.rfLoading && len(yp.subCues) == 0 && yp.rfStatus != "" {
+				a.drawAISubStatus(c, "yt-rf", aisub.Status{Kind: aisub.StatusPreparing, Detail: yp.rfStatus}, bottomOffset)
+			}
 			if !a.clear && hasNative {
 				if cue, ok := ytActiveCue(yp.subCues, at); ok {
 					ui.Column(c.Key("yt-sub-overlay")).Absolute().Left(32).Right(32).Bottom(bottomOffset).
@@ -1712,9 +1735,11 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 
 			// Subtitles button (always shown so AI real-time subtitles are reachable even without CC tracks).
 			subLbl := "字幕"
-			subActive := a.aiSub.on || (yp.activeSubIdx >= 0 && !a.subtitlesOff)
+			subActive := a.aiSub.on || yp.rfActive || (yp.activeSubIdx >= 0 && !a.subtitlesOff)
 			if a.aiSub.on {
 				subLbl = "AI 字幕"
+			} else if yp.rfActive {
+				subLbl = "Read Frog 字幕"
 			} else if yp.activeSubIdx >= 0 && yp.activeSubIdx < len(yp.subtitles) {
 				subLbl = "CC " + yp.subtitles[yp.activeSubIdx].Lang
 			}
@@ -1876,7 +1901,7 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 		}
 		pop.Children(func() {
 			// Off option + bilingual toggle
-			offOn := !a.aiSub.on && yp.activeSubIdx < 0
+			offOn := !a.aiSub.on && !yp.rfActive && yp.activeSubIdx < 0
 			offBtn := ui.ButtonBase(c.Key("ytsub:off")).Height(28).PaddingX(10).Radius(6).Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl("关闭字幕"))
 			if offOn {
 				offBtn.Background(pal.accent.Alpha(0.25))
@@ -1891,7 +1916,7 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 				a.ytSelectSubtitle(yp, -1)
 			}
 
-			if len(yp.subtitles) > 0 {
+			if len(yp.subtitles) > 0 || yp.rfActive {
 				biBtn := ui.ButtonBase(c.Key("ytsub:bi")).Height(28).PaddingX(10).Radius(6).Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl("双语显示"))
 				if biBtn.Hovered() {
 					biBtn.Background(ui.RGBA(255, 255, 255, 0.10))
@@ -1902,10 +1927,12 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 				if biBtn.Clicked() {
 					yp.subBilingual = !yp.subBilingual
 				}
+			}
 
+			if len(yp.subtitles) > 0 {
 				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
 				for i, tr := range yp.subtitles[:min(10, len(yp.subtitles))] {
-					on := !a.aiSub.on && yp.activeSubIdx == i
+					on := !a.aiSub.on && !yp.rfActive && yp.activeSubIdx == i
 					lbl := tr.Name
 					if tr.Auto {
 						lbl += " (自动)"
@@ -1923,6 +1950,11 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 						a.setAISubEnabled(false, key)
 						a.ytSelectSubtitle(yp, i)
 					}
+				}
+			}
+			if !yp.isLive() {
+				if choice(c.Key("ytsub:rf"), "Read Frog AI 生成字幕", !a.aiSub.on && yp.rfActive).Clicked() {
+					a.rfTranscribeYT(yp)
 				}
 			}
 			a.aiSubMenuItems(c, "yt-sub", key, func() { yp.subtitleOpen = false }, func() { a.ytSelectSubtitle(yp, -1) })

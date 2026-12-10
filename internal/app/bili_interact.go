@@ -78,6 +78,9 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 				bp.activeSubIdx = -1
 				bp.subCues = nil
 			}
+			if !a.subtitlesOff && len(bp.subtitles) == 0 && a.rfCanUseCloudTranscribe() && !bp.rfActive {
+				a.rfTranscribeBili(bp)
+			}
 		})
 	}()
 }
@@ -87,6 +90,7 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	if b == nil || b.svc == nil || bp == nil {
 		return
 	}
+	a.rfStopBiliSession(bp)
 	if idx < 0 || idx >= len(bp.subtitles) {
 		bp.activeSubIdx = -1
 		bp.subCues = nil
@@ -102,6 +106,8 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	bp.subGen++
 	gen, svc := bp.subGen, b.svc
 	a.toast = "字幕：" + track.Label
+	wantTrans := !a.subTranslateOff && !isChineseSubtitleLang(track.Lang) && a.rf.subTranslate && a.rfCanUseHostedTranslate()
+	targetLang := a.subtitleTranslateTarget()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
@@ -117,6 +123,21 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 				return
 			}
 			bp.subCues = cues
+		})
+		if err != nil || !wantTrans || len(cues) == 0 {
+			return
+		}
+		tctx, tcancel := context.WithTimeout(context.Background(), 45*time.Second)
+		translated, terr := a.rfTranslateBiliCues(tctx, cues, targetLang, true)
+		tcancel()
+		if terr != nil {
+			return
+		}
+		a.post(func() {
+			if a.bili != b || b.player != bp || bp.subGen != gen {
+				return
+			}
+			bp.subCues = translated
 		})
 	}()
 }
@@ -146,11 +167,13 @@ func (bp *biliPlayer) aiSubSource() aisub.StreamSource {
 }
 
 func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
-	nativeActive := !a.aiSub.on && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
-	active := a.aiSub.on || nativeActive
+	nativeActive := !a.aiSub.on && !bp.rfActive && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
+	active := a.aiSub.on || bp.rfActive || nativeActive
 	label := "字幕"
 	if a.aiSub.on {
 		label = "AI 字幕"
+	} else if bp.rfActive {
+		label = "Read Frog 字幕"
 	} else if nativeActive {
 		label = "字幕 开"
 	}
@@ -164,7 +187,7 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 	}
 	key := bp.aiSubKey()
 	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 184, func() {
-		if choice(c, "关闭字幕", !a.aiSub.on && bp.activeSubIdx < 0).Clicked() {
+		if choice(c, "关闭字幕", !a.aiSub.on && !bp.rfActive && bp.activeSubIdx < 0).Clicked() {
 			bp.subtitleOpen = false
 			a.setAISubEnabled(false, key)
 			a.biliSelectSubtitle(bp, -1)
@@ -176,11 +199,14 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 			}
 		}
 		for i, tr := range bp.subtitles {
-			if choice(c, biliFirstNonEmpty(tr.Label, tr.Lang), !a.aiSub.on && bp.activeSubIdx == i).Clicked() {
+			if choice(c, biliFirstNonEmpty(tr.Label, tr.Lang), !a.aiSub.on && !bp.rfActive && bp.activeSubIdx == i).Clicked() {
 				bp.subtitleOpen = false
 				a.setAISubEnabled(false, key)
 				a.biliSelectSubtitle(bp, i)
 			}
+		}
+		if choice(c, "Read Frog AI 生成字幕", !a.aiSub.on && bp.rfActive).Clicked() {
+			a.rfTranscribeBili(bp)
 		}
 		a.aiSubMenuItems(c, "bili-sub", key, func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })
 		a.subtitleSizeRow(c, "bili-sub-size")
@@ -188,16 +214,22 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 }
 
 func (a *app) biliSubtitleOverlay(c *ui.Context, bp *biliPlayer, at time.Duration, controlsVisible bool, stageH float32) {
-	if a.clear || bp == nil || bp.activeSubIdx < 0 || len(bp.subCues) == 0 {
-		return
-	}
-	text := bili.ActiveSubtitle(bp.subCues, at)
-	if text == "" {
+	if a.clear || bp == nil {
 		return
 	}
 	bottomInset := float32(28)
 	if controlsVisible {
 		bottomInset = 78
+	}
+	if bp.rfActive && bp.rfLoading && len(bp.subCues) == 0 && bp.rfStatus != "" {
+		a.drawAISubStatus(c, "bili-rf", aisub.Status{Kind: aisub.StatusPreparing, Detail: bp.rfStatus}, bottomInset)
+	}
+	if (!bp.rfActive && bp.activeSubIdx < 0) || len(bp.subCues) == 0 {
+		return
+	}
+	text := bili.ActiveSubtitle(bp.subCues, at)
+	if text == "" {
+		return
 	}
 	ui.Row(c.Key("bili-sub-overlay")).Absolute().Left(32).Right(32).Bottom(bottomInset).
 		Justify(ui.Center).AlignItems(ui.End).PassThrough().ZIndex(18).Children(func() {

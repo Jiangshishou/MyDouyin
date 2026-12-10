@@ -290,6 +290,12 @@ type biliPlayer struct {
 	subGen            int
 	chapters          []bili.Chapter
 
+	rfActive  bool
+	rfLoading bool
+	rfStatus  string
+	rfErr     string
+	rfCancel  context.CancelFunc
+
 	// Authenticated video & author relations + fav folder modal
 	rel         bili.VideoRelation
 	relLoaded   bool
@@ -454,6 +460,10 @@ func (bp *biliPlayer) releasePlayer() {
 	if bp.cancel != nil {
 		bp.cancel()
 		bp.cancel = nil
+	}
+	if bp.rfCancel != nil {
+		bp.rfCancel()
+		bp.rfCancel = nil
 	}
 	bp.loading = false
 	bp.loadGen++
@@ -913,6 +923,14 @@ func (a *app) biliPlayPart(idx int) {
 	bp.activeSubIdx = -1
 	bp.subCues = nil
 	bp.subGen++
+	if bp.rfCancel != nil {
+		bp.rfCancel()
+		bp.rfCancel = nil
+	}
+	bp.rfActive = false
+	bp.rfLoading = false
+	bp.rfStatus = ""
+	bp.rfErr = ""
 	bp.chapters = nil
 	bp.chaptersOpen = false
 	bp.cmReplyRoot = 0
@@ -1001,6 +1019,10 @@ func (a *app) biliLoadStream(bp *biliPlayer, cid int64, resume time.Duration) {
 	if bp.cancel != nil {
 		bp.cancel()
 		bp.cancel = nil
+	}
+	if bp.rfCancel != nil {
+		bp.rfCancel()
+		bp.rfCancel = nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	bp.cancel = cancel
@@ -2138,7 +2160,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		a.biliSponsorOverlay(c, bp, at, wantControls)
 		a.biliResumeHintOverlay(c, bp, wantControls)
 		subBottom := onOff(wantControls, float32(78), 28)
-		hasNative := bp.activeSubIdx >= 0 && len(bp.subCues) > 0
+		hasNative := !a.subtitlesOff && (bp.activeSubIdx >= 0 || bp.rfActive) && len(bp.subCues) > 0
 		if !a.syncAndDrawAISubtitle(c, "bili", bp.aiSubSource(), at, bp.paused, hasNative, subBottom, bounds.H) {
 			a.biliSubtitleOverlay(c, bp, at, wantControls, bounds.H)
 		}
