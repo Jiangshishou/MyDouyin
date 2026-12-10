@@ -1376,13 +1376,8 @@ func rfDrawStyledLine(c *ui.Context, baseSize float32, text string, ts readfrog.
 	}
 	sz := baseSize * float32(scale) / 100.0
 	el := ui.Text(c, tl(text)).FontSize(sz).FontWeight(weight).TextColor(col).TextAlign(ui.Center).MaxLines(3).PassThrough()
-	switch ts.FontFamily {
-	case "roboto":
-		el.Font("Roboto")
-	case "noto-sans":
-		el.Font("Noto Sans")
-	case "noto-serif":
-		el.Font("Noto Serif")
+	if fam := resolveRFSubtitleFont(ts.FontFamily); fam != "" {
+		el.Font(fam)
 	}
 	if blur {
 		el.Blur(3.2).Opacity(0.88)

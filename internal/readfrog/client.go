@@ -102,11 +102,49 @@ type HostedStatus struct {
 	Pools          []CreditPool
 }
 
-type TranscriptUsage struct {
+// TranscriptUsagePool represents one quota pool (monthly subscription or one-time bonus)
+// returned by /api/rpc/videoTranscript/getUsage.
+type TranscriptUsagePool struct {
+	ID               string `json:"id"` // "subscription" | "launchBonus"
 	UsedMinutes      int    `json:"usedMinutes"`
 	LimitMinutes     int    `json:"limitMinutes"`
 	RemainingMinutes int    `json:"remainingMinutes"`
-	Plan             string `json:"plan"`
+	ResetAt          string `json:"resetAt,omitempty"`
+	ExpiresAt        string `json:"expiresAt,omitempty"`
+}
+
+type TranscriptUsage struct {
+	UsedMinutes      int                   `json:"usedMinutes"`
+	LimitMinutes     int                   `json:"limitMinutes"`
+	RemainingMinutes int                   `json:"remainingMinutes"`
+	Plan             string                `json:"plan"`
+	ResetAt          string                `json:"resetAt,omitempty"`
+	ExpiresAt        string                `json:"expiresAt,omitempty"`
+	Pools            []TranscriptUsagePool `json:"pools,omitempty"`
+}
+
+// EffectivePools returns per-pool quotas when present, or synthesizes a single
+// monthly subscription pool from top-level usage totals for older responses.
+func (u *TranscriptUsage) EffectivePools() []TranscriptUsagePool {
+	if u == nil {
+		return nil
+	}
+	if len(u.Pools) > 0 {
+		out := make([]TranscriptUsagePool, len(u.Pools))
+		copy(out, u.Pools)
+		return out
+	}
+	if u.LimitMinutes <= 0 {
+		return nil
+	}
+	return []TranscriptUsagePool{{
+		ID:               "subscription",
+		UsedMinutes:      u.UsedMinutes,
+		LimitMinutes:     u.LimitMinutes,
+		RemainingMinutes: u.RemainingMinutes,
+		ResetAt:          u.ResetAt,
+		ExpiresAt:        u.ExpiresAt,
+	}}
 }
 
 type TranscriptSegment struct {

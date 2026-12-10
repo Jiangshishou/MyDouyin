@@ -36,6 +36,9 @@ type readFrogState struct {
 	loginErr   string
 	tokenDraft string
 	tokenBox   ui.Handle
+	fontCustom bool
+	fontDraft  string
+	fontBox    ui.Handle
 	wv         *mygo.WebView
 	pollGen    int
 
@@ -460,25 +463,44 @@ func (a *app) rfLogout() {
 
 func (a *app) rfStatusSummary() string {
 	if !a.rfLoggedIn() {
-		return "未登录，登录后可使用 Read Frog 账号额度翻译字幕及云端音频转录"
+		return tl("未登录，登录后可使用 Read Frog 账号额度翻译字幕及云端音频转录")
 	}
-	name := "Read Frog 用户"
+	name := tl("Read Frog 用户")
 	if a.rf.account != nil && a.rf.account.DisplayName() != "" {
 		name = a.rf.account.DisplayName()
 	}
-	parts := []string{"已登录：" + name}
+	parts := []string{tl(fmt.Sprintf("已登录：%s", name))}
 	if a.rf.hosted != nil {
-		vs := a.rf.hosted.VideoSubtitles
-		if vs.Normal.Available || vs.Advance.Available {
-			parts = append(parts, "视频翻译额度可用")
-		} else if vs.Normal.UnavailableReason != "" {
-			parts = append(parts, "翻译状态："+vs.Normal.UnavailableReason)
+		if pct, ok := a.rfRecurringRemainingPct(); ok {
+			parts = append(parts, tl(fmt.Sprintf("每周额度剩余 %d%%", pct)))
+		} else {
+			vs := a.rf.hosted.VideoSubtitles
+			if vs.Normal.Available || vs.Advance.Available {
+				parts = append(parts, tl("视频翻译额度可用"))
+			} else if vs.Normal.UnavailableReason != "" {
+				parts = append(parts, tl(fmt.Sprintf("翻译状态：%s", vs.Normal.UnavailableReason)))
+			}
 		}
 	}
 	if a.rf.usage != nil && a.rf.usage.LimitMinutes > 0 {
-		parts = append(parts, fmt.Sprintf("云端转录剩余 %d/%d 分钟", a.rf.usage.RemainingMinutes, a.rf.usage.LimitMinutes))
+		parts = append(parts, tl(fmt.Sprintf("云端转录剩余 %d/%d 分钟", a.rf.usage.RemainingMinutes, a.rf.usage.LimitMinutes)))
 	}
 	return strings.Join(parts, " · ")
+}
+
+func (a *app) rfRecurringRemainingPct() (int, bool) {
+	if a.rf.hosted == nil {
+		return 0, false
+	}
+	for _, p := range a.rf.hosted.Pools {
+		if p.PeriodKind == "weekly" || p.PeriodKind == "daily" {
+			return rfRemainingPercent(p.UsedPercent), true
+		}
+	}
+	if len(a.rf.hosted.Pools) > 0 {
+		return rfRemainingPercent(a.rf.hosted.Pools[0].UsedPercent), true
+	}
+	return 0, false
 }
 
 func (a *app) readFrogLoginDialog(c *ui.Context) {

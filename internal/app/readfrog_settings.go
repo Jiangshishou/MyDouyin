@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -29,10 +31,12 @@ type rfFontChoice struct {
 
 var rfFontChoices = []rfFontChoice{
 	{label: "系统默认", value: "system"},
-	{label: "Roboto", value: "roboto"},
 	{label: "思源黑体", value: "noto-sans"},
 	{label: "思源宋体", value: "noto-serif"},
+	{label: "Roboto", value: "roboto"},
 }
+
+const rfCustomFontLabel = "自定义本地字体"
 
 type rfColorPreset struct {
 	hex       string
@@ -62,8 +66,10 @@ var rfWeightChoices = []struct {
 	label  string
 	weight int
 }{
+	{label: "细体", weight: 300},
 	{label: "常规", weight: 400},
 	{label: "中等", weight: 500},
+	{label: "半粗", weight: 600},
 	{label: "粗体", weight: 700},
 }
 
@@ -103,13 +109,108 @@ func rfParseHexColor(hex string, fallback ui.Color) ui.Color {
 	return fallback
 }
 
+func rfRemainingPercent(used float64) int {
+	rem := int(math.Round(100.0 - used))
+	if rem < 0 {
+		return 0
+	}
+	if rem > 100 {
+		return 100
+	}
+	return rem
+}
+
+func rfFormatQuotaTimestamp(raw string, withClock bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			lt := t.Local()
+			if withClock {
+				return lt.Format("2006/01/02 15:04")
+			}
+			return lt.Format("2006/01/02")
+		}
+	}
+	return s
+}
+
+func (a *app) rfFontOptions(curFamily string) (opts []rfFontChoice, curLabel string, matched bool) {
+	opts = append([]rfFontChoice(nil), rfFontChoices...)
+	seenLabels := make(map[string]bool, len(opts)+32)
+	seenValues := make(map[string]bool, len(opts)+32)
+	for _, o := range opts {
+		seenLabels[strings.ToLower(o.label)] = true
+		seenValues[strings.ToLower(o.value)] = true
+	}
+	for _, fam := range rfSystemFonts() {
+		low := strings.ToLower(fam)
+		if seenLabels[low] || seenValues[low] {
+			continue
+		}
+		seenLabels[low] = true
+		seenValues[low] = true
+		opts = append(opts, rfFontChoice{label: fam, value: fam})
+	}
+	opts = append(opts, rfFontChoice{label: rfCustomFontLabel, value: "__custom__"})
+
+	if a.rf.fontCustom {
+		return opts, rfCustomFontLabel, false
+	}
+	trimmed := strings.TrimSpace(curFamily)
+	if trimmed == "" {
+		trimmed = "system"
+	}
+	for _, o := range opts[:len(opts)-1] {
+		if strings.EqualFold(o.value, trimmed) {
+			return opts, o.label, true
+		}
+	}
+	return opts, rfCustomFontLabel, false
+}
+
+func (a *app) applyCustomRFFont(raw string) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		a.rf.fontCustom = false
+		a.rf.fontDraft = ""
+		a.rf.cfg.Style.Main.FontFamily = "system"
+		a.rf.cfg.Style.Translation.FontFamily = "system"
+		a.rfTouchConfig()
+		a.toast = "字幕字体已恢复系统默认"
+		return
+	}
+	a.rf.fontCustom = true
+	a.rf.fontDraft = v
+	a.rf.cfg.Style.Main.FontFamily = v
+	a.rf.cfg.Style.Translation.FontFamily = v
+	a.rfTouchConfig()
+	a.toast = tl("字幕字体已切换：") + v
+}
+
 func (a *app) readFrogSettingsBody(s *settingsUI) {
 	c := s.c
 	a.rfEnsureConfig()
 
 	s.group("账号与额度", func() {
 		s.row("Read Frog 账号", a.rfStatusSummary(), func() {
-			ui.Row(c.Key("rf-acct-actions")).Wrap().Gap(6).Justify(ui.End).MaxWidth(260).Children(func() {
+			ui.Row(c.Key("rf-acct-actions")).Wrap().Gap(6).Justify(ui.End).MaxWidth(280).AlignItems(ui.Center).Children(func() {
+				if a.rfLoggedIn() && a.rf.usage != nil && strings.TrimSpace(a.rf.usage.Plan) != "" {
+					plan := strings.ToUpper(strings.TrimSpace(a.rf.usage.Plan))
+					ui.Box(c.Key("rf-plan-badge")).Height(24).PaddingX(8).Radius(6).Center().
+						Background(pal.accent.Alpha(0.14)).Children(func() {
+						ui.Text(c, rawStr(plan)).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
+					})
+				}
 				loginLbl := onOff(a.rfLoggedIn(), "切换账号", "登录 Read Frog")
 				if ui.Button(c.Key("rf-login-btn"), tl(loginLbl)).Clicked() {
 					a.rfOpenLoginDialog()
@@ -128,17 +229,25 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				}
 			})
 		})
-		if a.rfLoggedIn() {
-			s.row("额度与通道状态", a.rfQuotaDetailText(), func() {
-				statusPill := onOff(a.rfHasAvailableCredit(), "可用", "受限")
-				bg := onOff(a.rfHasAvailableCredit(), tvOKColor.Alpha(0.14), pal.press)
-				fg := onOff(a.rfHasAvailableCredit(), tvOKColor, pal.muted)
-				ui.Box(c.Key("rf-quota-pill")).Height(24).PaddingX(10).Radius(12).Center().Background(bg).Children(func() {
-					ui.Text(c, tl(statusPill)).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
-				})
-			})
-		}
 	})
+
+	if a.rfLoggedIn() {
+		s.group("内置 AI 额度", func() {
+			if s.collecting {
+				s.row("每周额度 / 赠送额度", a.rfQuotaDetailText(), nil)
+				return
+			}
+			a.rfBuiltInQuotaSection(c)
+		})
+
+		s.group("AI 字幕额度", func() {
+			if s.collecting {
+				s.row("每月额度 / 赠送额度", "AI 利用语音转文字技术获取任何视频的准确字幕", nil)
+				return
+			}
+			a.rfTranscriptQuotaSection(c)
+		})
+	}
 
 	s.group("模型与思考设置", func() {
 		type rfModelOpt struct {
@@ -365,15 +474,12 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				ui.Text(c, fmt.Sprintf("%d%%", int(val))).FontSize(12.5).TextColor(pal.muted).Width(38)
 			})
 		})
-		s.row("译文字重", "设置译文字体粗细", func() {
+		s.row("译文字重", "设置译文字体粗细（微软雅黑仅含细体/常规/粗体，切换多字重本地字体可区分全部档位）", func() {
 			labels := make([]string, len(rfWeightChoices))
-			cur := rfWeightChoices[0].label
 			for i, ch := range rfWeightChoices {
 				labels[i] = ch.label
-				if ch.weight == cfg.Style.Translation.FontWeight {
-					cur = ch.label
-				}
 			}
+			cur := rfClosestWeightLabel(cfg.Style.Translation.FontWeight)
 			s.seg("rf-tr-weight", "译文字重选择", cur, labels, func(v string) {
 				for _, ch := range rfWeightChoices {
 					if ch.label == v {
@@ -384,15 +490,12 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				}
 			})
 		})
-		s.row("原文字重", "设置原文字体粗细", func() {
+		s.row("原文字重", "设置原文字体粗细（微软雅黑仅含细体/常规/粗体，切换多字重本地字体可区分全部档位）", func() {
 			labels := make([]string, len(rfWeightChoices))
-			cur := rfWeightChoices[0].label
 			for i, ch := range rfWeightChoices {
 				labels[i] = ch.label
-				if ch.weight == cfg.Style.Main.FontWeight {
-					cur = ch.label
-				}
 			}
+			cur := rfClosestWeightLabel(cfg.Style.Main.FontWeight)
 			s.seg("rf-main-weight", "原文字重选择", cur, labels, func(v string) {
 				for _, ch := range rfWeightChoices {
 					if ch.label == v {
@@ -403,26 +506,51 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				}
 			})
 		})
-		s.row("字幕字体", "选择中文字幕与外文字幕的字体风格", func() {
-			labels := make([]string, len(rfFontChoices))
-			cur := rfFontChoices[0].label
-			for i, ch := range rfFontChoices {
-				labels[i] = ch.label
-				if ch.value == cfg.Style.Translation.FontFamily {
-					cur = ch.label
-				}
-			}
-			if trSelect(c.Key("rf-font-family"), &cur, labels).Width(150).Label(tl("字幕字体选择")).Changed() {
-				for _, ch := range rfFontChoices {
-					if ch.label == cur {
-						a.rf.cfg.Style.Translation.FontFamily = ch.value
-						a.rf.cfg.Style.Main.FontFamily = ch.value
-						a.rfTouchConfig()
-						break
+
+		fontOpts, curFontLabel, matchedFont := a.rfFontOptions(cfg.Style.Translation.FontFamily)
+		fontLabels := make([]string, len(fontOpts))
+		for i, o := range fontOpts {
+			fontLabels[i] = o.label
+		}
+		s.row("字幕字体", "支持预设风格与本机已安装字体，实时同步到播放器与预览条", func() {
+			if trSelect(c.Key("rf-font-family"), &curFontLabel, fontLabels).Width(190).Label(tl("字幕字体选择")).Changed() {
+				if curFontLabel == rfCustomFontLabel {
+					a.rf.fontCustom = true
+					if strings.TrimSpace(a.rf.fontDraft) == "" && !rfIsPresetFamily(cfg.Style.Translation.FontFamily) {
+						a.rf.fontDraft = strings.TrimSpace(cfg.Style.Translation.FontFamily)
+					}
+				} else {
+					for _, o := range fontOpts {
+						if o.label == curFontLabel {
+							a.rf.fontCustom = false
+							a.rf.fontDraft = o.value
+							a.rf.cfg.Style.Translation.FontFamily = o.value
+							a.rf.cfg.Style.Main.FontFamily = o.value
+							a.rfTouchConfig()
+							break
+						}
 					}
 				}
 			}
 		})
+		if a.rf.fontCustom || (!matchedFont && !rfIsPresetFamily(cfg.Style.Translation.FontFamily)) || s.searching() {
+			if !a.rf.fontCustom && strings.TrimSpace(a.rf.fontDraft) == "" && !rfIsPresetFamily(cfg.Style.Translation.FontFamily) {
+				a.rf.fontDraft = cfg.Style.Translation.FontFamily
+			}
+			s.row("自定义本地字体", "输入本机已安装字体名称（可用逗号分隔多个回退字体），留空恢复默认", func() {
+				ui.Row(c.Key("rf-font-custom-wrap")).Gap(8).AlignItems(ui.Center).Children(func() {
+					in := ui.TextInput(c.Key("rf-font-custom-in"), &a.rf.fontDraft).Bind(&a.rf.fontBox).Width(176).Height(28).
+						Placeholder(tl("如 LXGW WenKai")).FontSize(12.5).Label(tl("自定义字幕字体输入"))
+					if in.Submitted() {
+						a.applyCustomRFFont(a.rf.fontDraft)
+					}
+					if ui.Button(c.Key("rf-font-custom-apply"), tl("应用")).Clicked() {
+						a.applyCustomRFFont(a.rf.fontDraft)
+					}
+				})
+			})
+		}
+
 		s.row("译文颜色", "选择译文字幕颜色", func() {
 			a.rfColorRow(c, "rf-tr-color", true, cfg.Style.Translation.Color, func(hex string) {
 				a.rf.cfg.Style.Translation.Color = hex
@@ -490,11 +618,32 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 			if cfg.Style == defStyle {
 				b.Disabled(true)
 			} else if b.Clicked() {
+				a.rf.fontCustom = false
+				a.rf.fontDraft = ""
 				a.rf.cfg.Style = defStyle
 				a.rfTouchConfig()
 			}
 		})
 	})
+}
+
+func rfClosestWeightLabel(w int) string {
+	if w <= 0 {
+		w = 400
+	}
+	best := rfWeightChoices[1]
+	bestDiff := 9999
+	for _, ch := range rfWeightChoices {
+		diff := w - ch.weight
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff < bestDiff {
+			bestDiff = diff
+			best = ch
+		}
+	}
+	return best.label
 }
 
 func clampRFScale(v int) int {
@@ -505,6 +654,137 @@ func clampRFScale(v int) int {
 		return 150
 	}
 	return (v / 10) * 10
+}
+
+func (a *app) rfBuiltInQuotaSection(c *ui.Context) {
+	ui.Column(c.Key("rf-builtin-quota")).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
+		if a.rf.hosted == nil {
+			msg := "点击「刷新额度」获取最新每周与赠送额度"
+			if a.rf.checking {
+				msg = "正在刷新账号与额度信息…"
+			}
+			ui.Text(c, tl(msg)).FontSize(12.5).TextColor(pal.muted)
+			return
+		}
+		if len(a.rf.hosted.Pools) == 0 {
+			ui.Text(c, rawStr(a.rfQuotaDetailText())).FontSize(12.5).TextColor(pal.muted)
+			return
+		}
+		for i, pool := range a.rf.hosted.Pools {
+			if i > 0 {
+				ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
+			}
+			remPct := rfRemainingPercent(pool.UsedPercent)
+			kindLbl := "AI 额度"
+			switch pool.PeriodKind {
+			case "weekly":
+				kindLbl = "每周额度"
+			case "daily":
+				kindLbl = "每日额度"
+			case "once":
+				kindLbl = "赠送额度"
+			}
+			timeLbl := ""
+			if t := rfFormatQuotaTimestamp(pool.ResetAt, true); t != "" {
+				timeLbl = tl(fmt.Sprintf("%s 重置", t))
+			} else if t := rfFormatQuotaTimestamp(pool.ExpiresAt, true); t != "" {
+				timeLbl = tl(fmt.Sprintf("%s 过期", t))
+			}
+			topLeft := tl("内置 AI 额度")
+			if len(pool.Features) > 0 {
+				topLeft = tl(fmt.Sprintf("支持 %d 项功能", len(pool.Features)))
+			}
+			rfUsagePoolBar(c, fmt.Sprintf("rf-pool-ai-%d", i), topLeft, tl(fmt.Sprintf("剩余 %d%%", remPct)), tl(kindLbl), timeLbl, float32(remPct), remPct <= 10)
+		}
+	})
+}
+
+func (a *app) rfTranscriptQuotaSection(c *ui.Context) {
+	ui.Column(c.Key("rf-transcript-quota")).FillWidth().Padding(12, 16, 14, 16).Gap(10).Children(func() {
+		ui.Text(c, tl("AI 利用语音转文字技术获取任何视频的准确字幕")).FontSize(12).TextColor(pal.muted)
+		if a.rf.usage == nil {
+			msg := "点击「刷新额度」获取云端 AI 字幕额度"
+			if a.rf.checking {
+				msg = "正在刷新账号与额度信息…"
+			}
+			ui.Text(c, tl(msg)).FontSize(12.5).TextColor(pal.muted)
+			return
+		}
+		pools := a.rf.usage.EffectivePools()
+		if len(pools) == 0 {
+			if strings.EqualFold(strings.TrimSpace(a.rf.usage.Plan), "free") {
+				ui.Text(c, tl("当前为免费方案，升级订阅后可使用 AI 云端字幕额度")).FontSize(12.5).TextColor(pal.muted)
+			} else {
+				ui.Text(c, tl("暂无可用的 AI 云端字幕分钟数")).FontSize(12.5).TextColor(pal.muted)
+			}
+			return
+		}
+		for i, pool := range pools {
+			if i > 0 {
+				ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
+			}
+			title := "每月额度"
+			if pool.ID == "launchBonus" {
+				title = "赠送额度"
+			}
+			remPct := float32(0)
+			if pool.LimitMinutes > 0 {
+				remPct = float32(pool.RemainingMinutes) * 100.0 / float32(pool.LimitMinutes)
+				if remPct < 0 {
+					remPct = 0
+				} else if remPct > 100 {
+					remPct = 100
+				}
+			}
+			timeLbl := ""
+			if t := rfFormatQuotaTimestamp(pool.ResetAt, false); t != "" {
+				timeLbl = tl(fmt.Sprintf("%s 重置", t))
+			} else if t := rfFormatQuotaTimestamp(pool.ExpiresAt, false); t != "" {
+				timeLbl = tl(fmt.Sprintf("%s 过期", t))
+			}
+			rfUsagePoolBar(
+				c,
+				fmt.Sprintf("rf-pool-sub-%d", i),
+				tl(title),
+				tl(fmt.Sprintf("剩余 %d / %d 分钟", pool.RemainingMinutes, pool.LimitMinutes)),
+				tl(fmt.Sprintf("已用 %d 分钟", pool.UsedMinutes)),
+				timeLbl,
+				remPct,
+				remPct <= 10,
+			)
+		}
+	})
+}
+
+func rfUsagePoolBar(c *ui.Context, key, topLeft, topRight, botLeft, botRight string, pct float32, nearLimit bool) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	fillColor := pal.strong
+	if nearLimit {
+		fillColor = ui.Hex("#ef4444")
+	}
+	ui.Column(c.Key(key)).FillWidth().Gap(6).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, rawStr(topLeft)).FontSize(13).FontWeight(600).TextColor(pal.strong).Grow(1).SingleLine()
+			ui.Text(c, rawStr(topRight)).FontSize(12.5).FontWeight(500).TextColor(pal.muted).SingleLine()
+		})
+		ui.Box(c).FillWidth().Height(6).Radius(3).Background(pal.press).Clip().Children(func() {
+			if pct > 0 {
+				ui.Box(c).WidthPercent(pct).Height(6).Radius(3).Background(fillColor)
+			}
+		})
+		if botLeft != "" || botRight != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, rawStr(botLeft)).FontSize(11.5).TextColor(pal.faint).Grow(1).SingleLine()
+				if botRight != "" {
+					ui.Text(c, rawStr(botRight)).FontSize(11.5).TextColor(pal.faint).SingleLine()
+				}
+			})
+		}
+	})
 }
 
 func (a *app) rfColorRow(c *ui.Context, keyPrefix string, isTrans bool, curHex string, onPick func(string)) {
@@ -539,7 +819,7 @@ func (a *app) rfStylePreviewCard(c *ui.Context, style readfrog.SubtitleStyle) {
 				bgAlpha = 1
 			}
 			origText := "Every line flows naturally in context."
-			trText := tl("每句字幕都结合上下文自然翻译。")
+			trText := "每句字幕都结合上下文自然翻译。"
 
 			origColor := rfParseHexColor(style.Main.Color, white)
 			if style.DimOriginal {
@@ -554,24 +834,27 @@ func (a *app) rfStylePreviewCard(c *ui.Context, style readfrog.SubtitleStyle) {
 			origSize := baseSize * float32(style.Main.FontScale) / 100.0
 			trSize := baseSize * float32(style.Translation.FontScale) / 100.0
 
-			drawLine := func(txt string, sz float32, weight int, col ui.Color) {
-				ui.Text(c, tl(txt)).FontSize(sz).FontWeight(weight).TextColor(col).TextAlign(ui.Center).SingleLine()
+			drawLine := func(txt, fontFam string, sz float32, weight int, col ui.Color) {
+				el := ui.Text(c, tl(txt)).FontSize(sz).FontWeight(weight).TextColor(col).TextAlign(ui.Center).SingleLine()
+				if fam := resolveRFSubtitleFont(fontFam); fam != "" {
+					el.Font(fam)
+				}
 			}
 
 			ui.Column(c.Key("rf-preview-pill")).Padding(6, 12, 6, 12).Gap(3).Radius(8).
 				AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, bgAlpha)).Children(func() {
 				switch style.DisplayMode {
 				case readfrog.DisplayOriginalOnly:
-					drawLine(origText, origSize, style.Main.FontWeight, origColor)
+					drawLine(origText, style.Main.FontFamily, origSize, style.Main.FontWeight, origColor)
 				case readfrog.DisplayTranslationOnly:
-					drawLine(trText, trSize, style.Translation.FontWeight, trColor)
+					drawLine(trText, style.Translation.FontFamily, trSize, style.Translation.FontWeight, trColor)
 				default:
 					if style.TranslationPosition == readfrog.PosAbove {
-						drawLine(trText, trSize, style.Translation.FontWeight, trColor)
-						drawLine(origText, origSize, style.Main.FontWeight, origColor)
+						drawLine(trText, style.Translation.FontFamily, trSize, style.Translation.FontWeight, trColor)
+						drawLine(origText, style.Main.FontFamily, origSize, style.Main.FontWeight, origColor)
 					} else {
-						drawLine(origText, origSize, style.Main.FontWeight, origColor)
-						drawLine(trText, trSize, style.Translation.FontWeight, trColor)
+						drawLine(origText, style.Main.FontFamily, origSize, style.Main.FontWeight, origColor)
+						drawLine(trText, style.Translation.FontFamily, trSize, style.Translation.FontWeight, trColor)
 					}
 				}
 			})
@@ -588,6 +871,11 @@ func (a *app) rfHasAvailableCredit() bool {
 		if vs.Normal.Available || vs.Advance.Available {
 			return true
 		}
+		for _, p := range a.rf.hosted.Pools {
+			if p.UsedPercent < 100 {
+				return true
+			}
+		}
 	}
 	if a.rf.usage != nil && a.rf.usage.RemainingMinutes > 0 {
 		return true
@@ -598,31 +886,39 @@ func (a *app) rfHasAvailableCredit() bool {
 func (a *app) rfQuotaDetailText() string {
 	var parts []string
 	if a.rf.hosted != nil {
-		vs := a.rf.hosted.VideoSubtitles
-		if vs.Normal.Available {
-			parts = append(parts, "标准通道可用")
-		} else {
-			parts = append(parts, "标准通道不可用")
+		for _, p := range a.rf.hosted.Pools {
+			rem := rfRemainingPercent(p.UsedPercent)
+			switch p.PeriodKind {
+			case "weekly":
+				parts = append(parts, tl(fmt.Sprintf("每周额度剩余 %d%%", rem)))
+			case "daily":
+				parts = append(parts, tl(fmt.Sprintf("每日额度剩余 %d%%", rem)))
+			case "once":
+				parts = append(parts, tl(fmt.Sprintf("赠送额度剩余 %d%%", rem)))
+			}
 		}
-		if vs.Advance.Available {
-			parts = append(parts, "高级通道可用")
-		} else {
-			parts = append(parts, "高级通道不可用")
+		if len(parts) == 0 {
+			vs := a.rf.hosted.VideoSubtitles
+			if vs.Normal.Available {
+				parts = append(parts, tl("标准通道可用"))
+			} else {
+				parts = append(parts, tl("标准通道不可用"))
+			}
+			if vs.Advance.Available {
+				parts = append(parts, tl("高级通道可用"))
+			} else {
+				parts = append(parts, tl("高级通道不可用"))
+			}
 		}
 	}
 	if a.rf.usage != nil && a.rf.usage.LimitMinutes > 0 {
-		parts = append(parts, fmt.Sprintf("云端转录剩余 %d/%d 分钟", a.rf.usage.RemainingMinutes, a.rf.usage.LimitMinutes))
+		parts = append(parts, tl(fmt.Sprintf("云端转录剩余 %d/%d 分钟", a.rf.usage.RemainingMinutes, a.rf.usage.LimitMinutes)))
 	}
 	if len(parts) == 0 {
 		if a.rf.checking {
-			return "正在刷新账号与额度信息…"
+			return tl("正在刷新账号与额度信息…")
 		}
-		return "点击右侧「刷新额度」获取最新通道与云端转录余量"
+		return tl("点击右侧「刷新额度」获取最新通道与云端转录余量")
 	}
-	// Translate each fragment so mixed status lines render cleanly in English too.
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = tl(p)
-	}
-	return strings.Join(out, " · ")
+	return strings.Join(parts, " · ")
 }

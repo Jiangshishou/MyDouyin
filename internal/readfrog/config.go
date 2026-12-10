@@ -25,7 +25,7 @@ var (
 
 // TextStyle configures typography and color for either the original or translated subtitle line.
 type TextStyle struct {
-	FontFamily string `json:"fontFamily,omitempty"` // system|roboto|noto-sans|noto-serif (default "system")
+	FontFamily string `json:"fontFamily,omitempty"` // preset (system|roboto|noto-sans|noto-serif) or local family name/list
 	FontScale  int    `json:"fontScale,omitempty"`  // 30..150 (default 100)
 	FontWeight int    `json:"fontWeight,omitempty"` // 300..700 (default 400)
 	Color      string `json:"color,omitempty"`      // hex e.g. "#FFFFFF"
@@ -81,11 +81,28 @@ func DefaultSubtitleConfig() SubtitleConfig {
 	}
 }
 
-func normalizeTextStyle(t TextStyle) TextStyle {
-	ff := strings.ToLower(strings.TrimSpace(t.FontFamily))
-	if !slices.Contains(ValidFontFamilies, ff) {
-		ff = "system"
+func normalizeFontFamily(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "system"
 	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "system"
+		}
+	}
+	low := strings.ToLower(s)
+	if slices.Contains(ValidFontFamilies, low) {
+		return low
+	}
+	if runes := []rune(s); len(runes) > 120 {
+		return strings.TrimSpace(string(runes[:120]))
+	}
+	return s
+}
+
+func normalizeTextStyle(t TextStyle) TextStyle {
+	ff := normalizeFontFamily(t.FontFamily)
 	scale := t.FontScale
 	if scale <= 0 {
 		scale = 100

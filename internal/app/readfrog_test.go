@@ -532,3 +532,123 @@ func TestReadFrogSubtitleStyleDisplayModes(t *testing.T) {
 		t.Fatalf("originalOnly expected only original, got %q", tt.Texts())
 	}
 }
+
+func TestReadFrogLocalFontsWeightsAndQuotaDisplay(t *testing.T) {
+	t.Parallel()
+	if got := resolveRFSubtitleFont("system"); got != "" {
+		t.Fatalf("resolveRFSubtitleFont(system) = %q, want empty", got)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"roboto", "Roboto"},
+		{"noto-sans", "Noto Sans SC"},
+		{"noto-serif", "Noto Serif SC"},
+		{"LXGW WenKai", "LXGW WenKai, 霞鹜文楷, LXGW WenKai Screen"},
+		{"SimSun", "SimSun"},
+	} {
+		got := resolveRFSubtitleFont(tc.in)
+		if !strings.HasPrefix(got, tc.want) || !strings.Contains(got, "system-ui") {
+			t.Fatalf("resolveRFSubtitleFont(%q) = %q, want prefix %q + fallback", tc.in, got, tc.want)
+		}
+	}
+
+	sysFonts := rfSystemFonts()
+	if len(sysFonts) == 0 {
+		t.Fatal("rfSystemFonts() returned empty list")
+	}
+
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 16),
+		settingsFile: sf,
+	})
+	a.loadSettings(sf)
+	a.rf.session = readfrog.SessionData{
+		SessionToken: "tok_quota_ui",
+		Name:         "禍威獸",
+		Email:        "kaiju@example.com",
+	}
+	a.rf.account = &readfrog.AccountInfo{Name: "禍威獸", Email: "kaiju@example.com"}
+	a.rf.hosted = &readfrog.HostedStatus{
+		VideoSubtitles: readfrog.FeatureStatus{
+			Normal:  readfrog.TierStatus{Available: true},
+			Advance: readfrog.TierStatus{Available: true},
+		},
+		Pools: []readfrog.CreditPool{
+			{
+				PeriodKind:  "weekly",
+				UsedPercent: 13,
+				ResetAt:     "2026-12-12T00:57:00+08:00",
+				Features:    []string{"pageTranslation", "customAction", "noteSuggestion", "selectionTranslation", "videoSubtitles", "inputTranslation", "chat"},
+			},
+			{
+				PeriodKind:  "once",
+				UsedPercent: 0,
+				ExpiresAt:   "2027-01-02T00:00:00+08:00",
+				Features:    []string{"pageTranslation", "customAction", "noteSuggestion", "selectionTranslation", "videoSubtitles", "inputTranslation", "chat"},
+			},
+		},
+	}
+	a.rf.usage = &readfrog.TranscriptUsage{
+		UsedMinutes:      64,
+		LimitMinutes:     300,
+		RemainingMinutes: 236,
+		Plan:             "pro",
+		Pools: []readfrog.TranscriptUsagePool{
+			{
+				ID:               "subscription",
+				UsedMinutes:      64,
+				LimitMinutes:     300,
+				RemainingMinutes: 236,
+				ResetAt:          "2026-12-28T00:00:00+08:00",
+			},
+		},
+	}
+
+	tt := newTester(a)
+	a.openReadFrogSettings()
+	tt.Frame()
+
+	for _, want := range []string{
+		"PRO",
+		"内置 AI 额度",
+		"支持 7 项功能",
+		"剩余 87%",
+		"每周额度",
+		"剩余 100%",
+		"赠送额度",
+		"AI 字幕额度",
+		"每月额度",
+		"剩余 236 / 300 分钟",
+		"已用 64 分钟",
+		"细体",
+		"中等",
+		"半粗",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("Read Frog settings missing %q; got=%q", want, tt.Texts())
+		}
+	}
+
+	// Custom local font & 500/600 weights round-trip through settings.json.
+	a.applyCustomRFFont("SimSun")
+	a.rf.cfg.Style.Main.FontWeight = 500
+	a.rf.cfg.Style.Translation.FontWeight = 600
+	a.rfTouchConfig()
+	if err := a.flushSettings(); err != nil {
+		t.Fatalf("flushSettings: %v", err)
+	}
+
+	next := &app{}
+	next.loadSettings(sf)
+	got := next.rfConfig()
+	if got.Style.Main.FontFamily != "SimSun" || got.Style.Translation.FontFamily != "SimSun" {
+		t.Fatalf("custom local font did not round-trip: %+v", got.Style)
+	}
+	if got.Style.Main.FontWeight != 500 || got.Style.Translation.FontWeight != 600 {
+		t.Fatalf("weights 500/600 did not round-trip: %+v", got.Style)
+	}
+}

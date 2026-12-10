@@ -74,13 +74,13 @@ func TestSubtitleConfigAndHelpers(t *testing.T) {
 			BgOpacity:           0,
 			BottomPercent:       99,
 			Main: TextStyle{
-				FontFamily: "bad-font",
+				FontFamily: "  LXGW WenKai  ",
 				FontScale:  10,
 				FontWeight: 999,
 				Color:      "00ffaa",
 			},
 			Translation: TextStyle{
-				FontFamily: "noto-serif",
+				FontFamily: "Roboto",
 				FontScale:  200,
 				FontWeight: 100,
 				Color:      "invalid",
@@ -93,11 +93,14 @@ func TestSubtitleConfigAndHelpers(t *testing.T) {
 	if custom.Style.BgOpacity != 0 || custom.Style.BottomPercent != 40 {
 		t.Fatalf("unexpected clamped BgOpacity/BottomPercent: %d / %d", custom.Style.BgOpacity, custom.Style.BottomPercent)
 	}
-	if custom.Style.Main.FontFamily != "system" || custom.Style.Main.FontScale != 30 || custom.Style.Main.FontWeight != 700 || custom.Style.Main.Color != "#00FFAA" {
+	if custom.Style.Main.FontFamily != "LXGW WenKai" || custom.Style.Main.FontScale != 30 || custom.Style.Main.FontWeight != 700 || custom.Style.Main.Color != "#00FFAA" {
 		t.Fatalf("unexpected clamped main style: %+v", custom.Style.Main)
 	}
-	if custom.Style.Translation.FontFamily != "noto-serif" || custom.Style.Translation.FontScale != 150 || custom.Style.Translation.FontWeight != 300 || custom.Style.Translation.Color != "#FFFFFF" {
+	if custom.Style.Translation.FontFamily != "roboto" || custom.Style.Translation.FontScale != 150 || custom.Style.Translation.FontWeight != 300 || custom.Style.Translation.Color != "#FFFFFF" {
 		t.Fatalf("unexpected clamped translation style: %+v", custom.Style.Translation)
+	}
+	if got := normalizeFontFamily(" \t "); got != "system" {
+		t.Fatalf("normalizeFontFamily(blank) = %q, want system", got)
 	}
 
 	if r, g, b, ok := ParseHexColor("#abc"); !ok || r != 0xaa || g != 0xbb || b != 0xcc {
@@ -627,5 +630,61 @@ func TestSessionStore(t *testing.T) {
 	empty, err := LoadSession(dir)
 	if err != nil || !strings.EqualFold(empty.SessionToken, "") {
 		t.Fatalf("expected empty after clear: %+v, %v", empty, err)
+	}
+}
+
+func TestCreditPoolsAndTranscriptUsagePools(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ORPCPrefix + "/hostedAi/status":
+			_, _ = w.Write([]byte(`{
+				"json": {
+					"featureStatus": {"videoSubtitles": {"normal": {"available": true}, "advance": {"available": true}}},
+					"creditPools": [
+						{"periodKind":"weekly","usedPercent":13,"resetAt":"2026-12-12T00:57:00+08:00","features":["pageTranslation","videoSubtitles","chat"]},
+						{"periodKind":"once","usedPercent":0,"expiresAt":"2027-01-02T00:00:00+08:00","features":["pageTranslation","videoSubtitles"]}
+					]
+				}
+			}`))
+		case ORPCPrefix + "/videoTranscript/getUsage":
+			_, _ = w.Write([]byte(`{
+				"json": {
+					"usedMinutes": 64,
+					"limitMinutes": 300,
+					"remainingMinutes": 236,
+					"plan": "pro",
+					"pools": [
+						{"id":"subscription","usedMinutes":64,"limitMinutes":300,"remainingMinutes":236,"resetAt":"2026-12-28T00:00:00+08:00"},
+						{"id":"launchBonus","usedMinutes":0,"limitMinutes":60,"remainingMinutes":60,"expiresAt":"2027-01-05T00:00:00+08:00"}
+					]
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(srv.URL, "tok", srv.Client())
+	st, err := cl.HostedStatus(context.Background())
+	if err != nil {
+		t.Fatalf("HostedStatus: %v", err)
+	}
+	if len(st.Pools) != 2 || st.Pools[0].PeriodKind != "weekly" || st.Pools[0].UsedPercent != 13 || len(st.Pools[0].Features) != 3 || st.Pools[1].PeriodKind != "once" {
+		t.Fatalf("unexpected credit pools: %+v", st.Pools)
+	}
+	usage, err := cl.VideoTranscriptUsage(context.Background())
+	if err != nil {
+		t.Fatalf("VideoTranscriptUsage: %v", err)
+	}
+	pools := usage.EffectivePools()
+	if usage.Plan != "pro" || len(pools) != 2 || pools[0].RemainingMinutes != 236 || pools[0].LimitMinutes != 300 || pools[1].ID != "launchBonus" {
+		t.Fatalf("unexpected usage pools: %+v / %+v", usage, pools)
+	}
+
+	legacy := &TranscriptUsage{UsedMinutes: 12, LimitMinutes: 100, RemainingMinutes: 88, Plan: "pro"}
+	lp := legacy.EffectivePools()
+	if len(lp) != 1 || lp[0].ID != "subscription" || lp[0].RemainingMinutes != 88 {
+		t.Fatalf("unexpected legacy EffectivePools: %+v", lp)
 	}
 }
