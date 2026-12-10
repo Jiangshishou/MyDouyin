@@ -36,9 +36,10 @@ type Config struct {
 	LLMAPIKey  string `json:"llmApiKey,omitempty"`
 	LLMModel   string `json:"llmModel,omitempty"`
 
-	ReadFrogModel  string `json:"readFrogModel,omitempty"`
-	ReadFrogToken  string `json:"-"` // hydrated from readfrog-session.json at runtime
-	ReadFrogAPIURL string `json:"-"` // optional override for tests
+	ReadFrogModel     string `json:"readFrogModel,omitempty"`
+	ReadFrogReasoning string `json:"-"` // hydrated from readfrog-session.json at runtime
+	ReadFrogToken     string `json:"-"` // hydrated from readfrog-session.json at runtime
+	ReadFrogAPIURL    string `json:"-"` // optional override for tests
 }
 
 // Preset prefills common BaseURL and Model fields in Settings without
@@ -81,19 +82,20 @@ var Presets = []Preset{
 // Normalized returns a trimmed copy with defaults applied.
 func (c Config) Normalized() Config {
 	out := Config{
-		BaseURL:        strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
-		APIKey:         strings.TrimSpace(c.APIKey),
-		Model:          strings.TrimSpace(c.Model),
-		Language:       strings.TrimSpace(c.Language),
-		TranslateMode:  c.TranslateMode,
-		TargetLang:     strings.TrimSpace(c.TargetLang),
-		Bilingual:      c.Bilingual,
-		LLMBaseURL:     strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
-		LLMAPIKey:      strings.TrimSpace(c.LLMAPIKey),
-		LLMModel:       strings.TrimSpace(c.LLMModel),
-		ReadFrogModel:  strings.TrimSpace(c.ReadFrogModel),
-		ReadFrogToken:  strings.TrimSpace(c.ReadFrogToken),
-		ReadFrogAPIURL: strings.TrimRight(strings.TrimSpace(c.ReadFrogAPIURL), "/"),
+		BaseURL:           strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
+		APIKey:            strings.TrimSpace(c.APIKey),
+		Model:             strings.TrimSpace(c.Model),
+		Language:          strings.TrimSpace(c.Language),
+		TranslateMode:     c.TranslateMode,
+		TargetLang:        strings.TrimSpace(c.TargetLang),
+		Bilingual:         c.Bilingual,
+		LLMBaseURL:        strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
+		LLMAPIKey:         strings.TrimSpace(c.LLMAPIKey),
+		LLMModel:          strings.TrimSpace(c.LLMModel),
+		ReadFrogModel:     strings.TrimSpace(c.ReadFrogModel),
+		ReadFrogReasoning: strings.TrimSpace(c.ReadFrogReasoning),
+		ReadFrogToken:     strings.TrimSpace(c.ReadFrogToken),
+		ReadFrogAPIURL:    strings.TrimRight(strings.TrimSpace(c.ReadFrogAPIURL), "/"),
 	}
 	switch out.TranslateMode {
 	case TranslateFree, TranslateLLM, TranslateReadFrog, TranslateOff:

@@ -9,6 +9,7 @@ import (
 	"douyin/internal/aisub"
 	"douyin/internal/dy"
 	"douyin/internal/media"
+	"douyin/internal/readfrog"
 	"douyin/internal/tiktok"
 )
 
@@ -96,9 +97,14 @@ func (a *app) ensureSubtitle(s *slot) {
 		return
 	}
 
-	// If raw cues are already loaded, check whether we still need Chinese translation.
+	targetLang := a.subtitleTranslateTarget()
+	if a.rfLoggedIn() {
+		targetLang = a.rfTargetLang()
+	}
+
+	// If raw cues are already loaded, check whether we still need translation.
 	if s.subLoadedURL == track.URL {
-		if !a.subTranslateOff && !isChineseSubtitleLang(track.Lang) && len(s.subRawCues) > 0 && len(s.subTransCues) == 0 && !s.subTranslating && !s.subTransFailed {
+		if !a.subTranslateOff && !rfLangMatchesTarget(track.Lang, targetLang) && len(s.subRawCues) > 0 && len(s.subTransCues) == 0 && !s.subTranslating && !s.subTransFailed {
 			a.translateSubtitleCues(s, track.URL, s.subRawCues)
 		}
 		return
@@ -116,7 +122,7 @@ func (a *app) ensureSubtitle(s *slot) {
 	s.subLoading = true
 	targetURL := track.URL
 	trackLang := track.Lang
-	wantTrans := !a.subTranslateOff && !isChineseSubtitleLang(trackLang)
+	wantTrans := !a.subTranslateOff && !rfLangMatchesTarget(trackLang, targetLang)
 	go func() {
 		cues, err := fetch(targetURL)
 		a.post(func() {
@@ -156,6 +162,17 @@ func (a *app) translateSubtitleCues(s *slot, trackURL string, cues []tiktok.Subt
 	if s == nil || len(cues) == 0 || s.subTranslating {
 		return
 	}
+	trackLang := ""
+	if s.subTrack >= 0 && s.subTrack < len(s.v.Subtitles) {
+		trackLang = s.v.Subtitles[s.subTrack].Lang
+	}
+	if a.rfCanUseHostedTranslate() {
+		a.rfTranslateTTCues(s, trackURL, cues, trackLang, false)
+		return
+	}
+	if a.rfLoggedIn() {
+		return
+	}
 	itemID := s.v.ID
 	subID := originalSubtitleID(s.v.Subtitles, s.subTrack)
 	fn := a.translateCues
@@ -184,6 +201,38 @@ func (a *app) translateSubtitleCues(s *slot, trackURL string, cues []tiktok.Subt
 			s.subTransCues = translated
 		})
 	}()
+}
+
+func (a *app) ttTranslateCurrentWithReadFrog(s *slot) {
+	if s == nil {
+		return
+	}
+	if !a.rfLoggedIn() {
+		a.toast = "请先在设置中登录 Read Frog 账号"
+		a.openReadFrogSettings()
+		return
+	}
+	a.subtitlesOff = false
+	a.subTranslateOff = false
+	a.setAISubEnabled(false, a.slotAISubKey(s))
+	if s.subLoading {
+		a.toast = "当前字幕正在加载，请稍候"
+		return
+	}
+	trackLang := ""
+	if s.subTrack >= 0 && s.subTrack < len(s.v.Subtitles) {
+		trackLang = s.v.Subtitles[s.subTrack].Lang
+	}
+	if len(s.subRawCues) > 0 {
+		a.rfTranslateTTCues(s, s.subLoadedURL, s.subRawCues, trackLang, true)
+		return
+	}
+	if len(s.v.Subtitles) > 0 {
+		s.subTransFailed = false
+		a.ensureSubtitle(s)
+		return
+	}
+	a.toast = "当前视频暂无可翻译字幕"
 }
 
 func (a *app) activeSubtitleCues(s *slot) []tiktok.SubtitleCue {
@@ -283,21 +332,43 @@ func (a *app) toggleCommentTranslation(sh *sheet, cm dy.Comment) {
 
 // subtitleOverlay renders the active WebVTT cue above the bottom caption/controls safe zone.
 func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomInset, stageH float32) {
-	cues := a.activeSubtitleCues(s)
-	if !a.isTikTok() || a.subtitlesOff || a.clear || a.listen || s == nil || s.v.Live != nil || len(cues) == 0 {
+	if !a.isTikTok() || a.subtitlesOff || a.clear || a.listen || s == nil || s.v.Live != nil {
 		return
 	}
-	text := tiktok.ActiveSubtitle(cues, at)
-	if text == "" {
+	orig := ttActiveSubtitleText(s.subRawCues, at)
+	trans := ""
+	if !a.subTranslateOff && len(s.subTransCues) > 0 {
+		trans = ttActiveSubtitleText(s.subTransCues, at)
+	}
+	if orig == "" && trans != "" {
+		orig = trans
+		trans = ""
+	}
+	hasCue := orig != "" || trans != ""
+	if st := rfGetTTStatus(s); st != "" {
+		a.rfDrawStatusBadge(c, "tt-rf", st, bottomInset, stageH, hasCue)
+	}
+	if !hasCue {
 		return
 	}
-	ui.Row(c.Key("subtitle-layer")).Absolute().Left(84).Right(84).Bottom(bottomInset).
-		Justify(ui.Center).AlignItems(ui.End).PassThrough().ZIndex(6).Children(func() {
-		size := a.subtitleFont(stageH)
-		ui.Box(c.Key("subtitle-pill")).MaxWidth(size*42).Padding(size*0.38, size*0.85).Radius(10).
-			Background(ui.RGBA(0, 0, 0, 0.62)).PassThrough().Children(func() {
-			ui.Text(c, tl(text)).FontSize(size).FontWeight(600).TextColor(white).MaxLines(3).PassThrough()
-		})
+	forceMode := ""
+	if a.subTranslateOff {
+		forceMode = readfrog.DisplayOriginalOnly
+	}
+	a.rfDrawSubtitleCue(c, rfCueOverlayOpts{
+		key:               "subtitle-layer",
+		pillKey:           "subtitle-pill",
+		orig:              orig,
+		trans:             trans,
+		sidePad:           84,
+		baseBottom:        bottomInset,
+		controlsVisible:   bottomInset > 80,
+		controlsClearance: 36,
+		stageH:            stageH,
+		zIndex:            6,
+		radius:            10,
+		maxWidthMult:      42,
+		forceDisplayMode:  forceMode,
 	})
 }
 
@@ -360,30 +431,52 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 	case hasTikTokSubs:
 		active = true
 	}
-	b := chip(c.Key("subtitle"), label, active)
+	var b ui.Element
+	if a.rfLoggedIn() {
+		b = rfChip(c.Key("subtitle"), label, active)
+	} else {
+		b = chip(c.Key("subtitle"), label, active)
+	}
 	b.Label(tl("字幕：" + label))
 	if b.Clicked() {
 		a.subtitleOpen = !a.subtitleOpen
 	}
 	key := a.slotAISubKey(s)
-	barMenu(c, "subtitle-menu", b, &a.subtitleOpen, 184, func() {
+	menuW := float32(184)
+	if a.rfLoggedIn() {
+		menuW = 210
+	}
+	barMenu(c, "subtitle-menu", b, &a.subtitleOpen, menuW, func() {
+		if a.rfLoggedIn() {
+			a.rfPlayerMenuItems(c, "tt-sub", hasTikTokSubs, false, false,
+				func() { a.subtitleOpen = false },
+				func() { a.ttTranslateCurrentWithReadFrog(s) },
+				nil)
+			if hasTikTokSubs {
+				a.rfDisplayModeRow(c, "tt-sub-rf-mode")
+			}
+			ui.Box(c).FillWidth().Height(1).Margin(3, 0, 3, 0).Background(ui.RGBA(255, 255, 255, 0.12))
+		}
 		offActive := !a.aiSub.on && (!hasTikTokSubs || a.subtitlesOff)
 		if choice(c, "关闭字幕", offActive).Clicked() {
 			a.subtitleOpen = false
 			a.setAISubEnabled(false, key)
+			a.rfStopTTSession(s)
 			if hasTikTokSubs {
 				a.subtitlesOff = true
 			}
 		}
 		if hasTikTokSubs {
-			if choice(c, "自动译为中文", !a.aiSub.on && !a.subtitlesOff && !a.subTranslateOff).Clicked() {
-				a.subtitleOpen = false
-				a.setAISubEnabled(false, key)
-				a.subtitlesOff = false
-				a.subTranslateOff = !a.subTranslateOff
-				if !a.subTranslateOff {
-					s.subTransFailed = false
-					a.ensureSubtitle(s)
+			if !a.rfLoggedIn() {
+				if choice(c, "自动译为中文", !a.aiSub.on && !a.subtitlesOff && !a.subTranslateOff).Clicked() {
+					a.subtitleOpen = false
+					a.setAISubEnabled(false, key)
+					a.subtitlesOff = false
+					a.subTranslateOff = !a.subTranslateOff
+					if !a.subTranslateOff {
+						s.subTransFailed = false
+						a.ensureSubtitle(s)
+					}
 				}
 			}
 			for i, tr := range s.v.Subtitles {
@@ -391,6 +484,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 				if choice(c, tr.Label, selected).Clicked() {
 					a.subtitleOpen = false
 					a.setAISubEnabled(false, key)
+					a.rfStopTTSession(s)
 					a.subtitlesOff = false
 					a.subtitleLang = tr.Lang
 					s.subTrack = i

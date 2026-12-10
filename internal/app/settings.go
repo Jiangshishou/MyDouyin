@@ -20,10 +20,16 @@ import (
 	"douyin/internal/fq"
 	livepkg "douyin/internal/live"
 	"douyin/internal/plugin"
+	"douyin/internal/readfrog"
 	"douyin/internal/yt"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+type rfSaved struct {
+	Customized bool `json:"customized,omitempty"`
+	readfrog.SubtitleConfig
+}
 
 // settings are what the app keeps between launches: the choices of the
 // settings dialog, and of the bar under the video that are the same ones
@@ -109,8 +115,9 @@ type settings struct {
 	YTTheater             bool          `json:"ytTheater,omitempty"`               // MyYouTube opens videos in 剧场 (#130)
 	AISub                 *aisub.Config `json:"aiSub,omitempty"`                   // AI 实时字幕用户自填接口配置
 	AISubAuto             bool          `json:"aiSubAuto,omitempty"`               // 无自带字幕时自动启用 AI 字幕
-	ReadFrogSubTranslate  bool          `json:"readFrogSubTranslate,omitempty"`    // 优先用 Read Frog 账号翻译自带字幕
-	ReadFrogCloudASR      bool          `json:"readFrogCloudTranscribe,omitempty"` // 无字幕时自动用 Read Frog 云端转录
+	ReadFrog              *rfSaved      `json:"readFrog,omitempty"`                // Read Frog 视频字幕翻译与样式配置
+	ReadFrogSubTranslate  bool          `json:"readFrogSubTranslate,omitempty"`    // legacy read-only
+	ReadFrogCloudASR      bool          `json:"readFrogCloudTranscribe,omitempty"` // legacy read-only
 	Lang                  string        `json:"lang,omitempty"`                    // 界面语言: "" for Chinese, "en" for English (#228)
 
 	BiliGridDensity string `json:"biliGridDensity,omitempty"` // MyBili feed card density: "", "medium", or "compact"
@@ -191,6 +198,19 @@ func (s settings) equal(other settings) bool {
 			vb = b.Normalized()
 		}
 		return va == vb
+	}
+	eqRF := func(x, y *rfSaved) bool {
+		def := readfrog.DefaultSubtitleConfig().Normalized()
+		vx, vy := rfSaved{SubtitleConfig: def}, rfSaved{SubtitleConfig: def}
+		if x != nil {
+			vx = *x
+			vx.SubtitleConfig = vx.SubtitleConfig.Normalized()
+		}
+		if y != nil {
+			vy = *y
+			vy.SubtitleConfig = vy.SubtitleConfig.Normalized()
+		}
+		return vx == vy
 	}
 	return s.AutoNext == other.AutoNext &&
 		s.ReverseNext == other.ReverseNext &&
@@ -274,8 +294,7 @@ func (s settings) equal(other settings) bool {
 		s.YTTheater == other.YTTheater &&
 		eqAISub(s.AISub, other.AISub) &&
 		s.AISubAuto == other.AISubAuto &&
-		s.ReadFrogSubTranslate == other.ReadFrogSubTranslate &&
-		s.ReadFrogCloudASR == other.ReadFrogCloudASR &&
+		eqRF(s.ReadFrog, other.ReadFrog) &&
 		s.Lang == other.Lang &&
 		s.BiliGridDensity == other.BiliGridDensity &&
 		s.BiliWatchLayout == other.BiliWatchLayout &&
@@ -526,8 +545,20 @@ func (a *app) loadSettings(file string) {
 		a.aiSub.cfg = aisub.Config{}
 	}
 	a.aiSub.autoEnable = s.AISubAuto
-	a.rf.subTranslate = s.ReadFrogSubTranslate
-	a.rf.cloudTranscribe = s.ReadFrogCloudASR
+	if s.ReadFrog != nil {
+		a.rf.cfg = s.ReadFrog.SubtitleConfig.Normalized()
+		a.rf.cfgReady = true
+		a.rf.cfgCustomized = s.ReadFrog.Customized || a.rf.cfg != readfrog.DefaultSubtitleConfig().Normalized()
+	} else {
+		a.rf.cfg = readfrog.DefaultSubtitleConfig()
+		a.rf.cfgReady = true
+		a.rf.cfgCustomized = false
+		if s.ReadFrogSubTranslate || s.ReadFrogCloudASR {
+			a.rf.cfg.AutoTranslate = s.ReadFrogSubTranslate
+			a.rf.cfg.CloudTranscribe = s.ReadFrogCloudASR
+			a.rf.cfgCustomized = true
+		}
+	}
 	a.biliGridDensity = normalizeBiliGridDensity(s.BiliGridDensity)
 	a.biliWatchLayout = normalizeBiliWatchLayout(s.BiliWatchLayout)
 	a.sponsor.on, a.sponsor.server, a.sponsor.policy = s.BiliSponsor, s.BiliSponsorServer, loadSponsorPolicy(s.BiliSponsorPolicy)
@@ -618,6 +649,13 @@ func (a *app) current() settings {
 	if norm := a.aiSub.cfg.Normalized(); !norm.IsZero() {
 		aiSubCfg = &norm
 	}
+	var rfCfg *rfSaved
+	if norm := a.rfConfig(); a.rf.cfgCustomized || norm != readfrog.DefaultSubtitleConfig().Normalized() {
+		rfCfg = &rfSaved{
+			Customized:     a.rf.cfgCustomized,
+			SubtitleConfig: norm,
+		}
+	}
 	boostRate := a.boostRateValue()
 	modeOrder, hiddenModes := a.modes.names()
 	dockOrder, hiddenDock := a.dyDock.names()
@@ -705,8 +743,7 @@ func (a *app) current() settings {
 		YTTheater:             a.ytTheater,
 		AISub:                 aiSubCfg,
 		AISubAuto:             a.aiSub.autoEnable,
-		ReadFrogSubTranslate:  a.rf.subTranslate,
-		ReadFrogCloudASR:      a.rf.cloudTranscribe,
+		ReadFrog:              rfCfg,
 		Lang:                  uiLang(),
 		KeyBindings:           a.keyOverrides,
 
@@ -905,6 +942,7 @@ const (
 	settingsChannels
 	settingsPlugins
 	settingsWatch
+	settingsReadFrog
 	settingsLook
 	settingsNetwork
 	settingsKeys
@@ -916,6 +954,7 @@ var settingsPageNames = [...]string{
 	settingsChannels: "频道与账号",
 	settingsPlugins:  "插件市场",
 	settingsWatch:    "播放与弹幕",
+	settingsReadFrog: "Read Frog",
 	settingsLook:     "外观与窗口",
 	settingsNetwork:  "网络与互联",
 	settingsKeys:     "快捷键",
@@ -927,7 +966,7 @@ var settingsNavSections = []struct {
 	pages []settingsPage
 }{
 	{"模式与频道", []settingsPage{settingsModes, settingsChannels, settingsPlugins}},
-	{"全局体验", []settingsPage{settingsWatch, settingsLook, settingsNetwork, settingsKeys, settingsAbout}},
+	{"全局体验", []settingsPage{settingsWatch, settingsReadFrog, settingsLook, settingsNetwork, settingsKeys, settingsAbout}},
 }
 
 var settingsModeGroupLabels = [modeGroupCount]string{
@@ -985,6 +1024,7 @@ var settingsPageIcons = [...]*ui.SVG{
 	settingsChannels: iconSettingsChannels,
 	settingsPlugins:  iconSettingsPlugins,
 	settingsWatch:    iconSettingsWatch,
+	settingsReadFrog: iconSettingsWatch,
 	settingsLook:     iconSettingsLook,
 	settingsNetwork:  iconSettingsNetwork,
 	settingsKeys:     iconSettingsKeys,
@@ -1007,6 +1047,11 @@ func (a *app) openModeSettings(m appMode) {
 func (a *app) openAISubSettings() {
 	a.settingsAISubOpen = true
 	a.openSettings(settingsWatch)
+}
+
+// openReadFrogSettings opens the standalone Read Frog settings page.
+func (a *app) openReadFrogSettings() {
+	a.openSettings(settingsReadFrog)
 }
 
 // openTVEngineSettings opens 各模式专属 → 影视剧集 with MyTV's TMDB & Android engine panel expanded.
@@ -1104,6 +1149,8 @@ func (a *app) settingsDialog(c *ui.Context) {
 									} else {
 										ui.Icon(c, settingsPageIcons[p]).Size(15, 15).TextColor(onOff(on, pal.strong, pal.muted))
 									}
+								} else if p == settingsReadFrog && readFrogLogo != nil {
+									ui.Image(c, readFrogLogo).Size(15, 15).Radius(3)
 								} else {
 									ui.Icon(c, settingsPageIcons[p]).Size(15, 15).TextColor(onOff(on, pal.strong, pal.muted))
 								}
@@ -1507,6 +1554,8 @@ func (a *app) settingsBody(c *ui.Context) {
 		a.settingsPluginsBody(s)
 	case settingsWatch:
 		a.settingsWatchBody(s)
+	case settingsReadFrog:
+		a.readFrogSettingsBody(s)
 	case settingsLook:
 		a.settingsLookBody(s)
 	case settingsNetwork:
@@ -1530,6 +1579,8 @@ func (a *app) settingsSearchResults(s *settingsUI) {
 	a.settingsPluginsBody(s)
 	s.breadcrumb = "播放与弹幕"
 	a.settingsWatchBody(s)
+	s.breadcrumb = "Read Frog"
+	a.readFrogSettingsBody(s)
 	s.breadcrumb = "外观与窗口"
 	a.settingsLookBody(s)
 	s.breadcrumb = "网络与互联"
@@ -2051,8 +2102,8 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 				}
 			})
 		}
-		aiPill := onOff(a.aiSub.cfg.Ready() || a.rfLoggedIn(), "已配置", "未配置")
-		s.disclosure("aisub", "AI 实时字幕接口", "自填 OpenAI 兼容语音识别与翻译接口", aiPill, a.aiSub.cfg.Ready() || a.rfLoggedIn(), &a.settingsAISubOpen, func() {
+		aiPill := onOff(a.aiSub.cfg.Ready(), "已配置", "未配置")
+		s.disclosure("aisub", "AI 实时字幕接口", "自填 OpenAI 兼容语音识别与翻译接口", aiPill, a.aiSub.cfg.Ready(), &a.settingsAISubOpen, func() {
 			a.aiSubRows(c, s.row)
 		})
 	})

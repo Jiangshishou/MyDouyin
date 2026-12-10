@@ -296,7 +296,6 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 			textField("aisub-llm-model", &a.aiSub.llmModelBox, &a.aiSub.cfg.LLMModel, "gpt-4o-mini", "AI 翻译模型名", false, nil)
 		})
 	}
-	a.readFrogSettingsRows(c, row)
 }
 
 func (a *app) aiSubTestSummary() string {
@@ -366,6 +365,7 @@ func (a *app) syncAndDrawAISubtitle(c *ui.Context, keyPrefix string, src aisub.S
 	cfg := a.aiSub.cfg.Normalized()
 	cfg.ReadFrogToken = strings.TrimSpace(a.rf.session.SessionToken)
 	cfg.ReadFrogModel = strings.TrimSpace(a.rf.session.SelectedModel)
+	cfg.ReadFrogReasoning = a.rfSelectedReasoning(cfg.ReadFrogModel)
 	if !cfg.Ready() {
 		a.aiSub.on = false
 		a.closeAISubSession()

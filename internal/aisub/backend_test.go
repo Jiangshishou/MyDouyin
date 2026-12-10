@@ -273,6 +273,23 @@ func TestReadFrogConfigAndTranslate(t *testing.T) {
 		case "/api/rpc/hostedAi/status":
 			_, _ = w.Write([]byte(`{"json":{"featureStatus":{"videoSubtitles":{"normal":{"accessAllowed":true,"available":true}}},"models":[{"id":"gpt-6-luna","name":"GPT-6 Luna","tier":"normal","available":true}]}}`))
 		case "/api/rpc/hostedAi/videoSubtitles/streamText":
+			var body struct {
+				JSON struct {
+					Model        string   `json:"model"`
+					Reasoning    string   `json:"reasoning"`
+					Instructions []string `json:"instructions"`
+					Prompt       string   `json:"prompt"`
+				} `json:"json"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode streamText body: %v", err)
+			}
+			if body.JSON.Reasoning != "medium" {
+				t.Errorf("expected reasoning=medium, got %q", body.JSON.Reasoning)
+			}
+			if len(body.JSON.Instructions) != 2 {
+				t.Errorf("expected 2 instructions parts, got %d", len(body.JSON.Instructions))
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "event: message\ndata: {\"json\":{\"type\":\"text-delta\",\"text\":\"[\\\"你好\\\"]\"}}\n\n")
 			fmt.Fprint(w, "event: message\ndata: {\"json\":{\"type\":\"finish\"}}\n\n")
@@ -283,12 +300,16 @@ func TestReadFrogConfigAndTranslate(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{
-		BaseURL:        srv.URL + "/asr",
-		TranslateMode:  TranslateReadFrog,
-		ReadFrogModel:  "gpt-6-luna",
-		ReadFrogToken:  "rf_tok",
-		ReadFrogAPIURL: srv.URL,
+		BaseURL:           srv.URL + "/asr",
+		TranslateMode:     TranslateReadFrog,
+		ReadFrogModel:     "gpt-6-luna",
+		ReadFrogReasoning: " medium ",
+		ReadFrogToken:     "rf_tok",
+		ReadFrogAPIURL:    srv.URL,
 	}.Normalized()
+	if cfg.ReadFrogReasoning != "medium" {
+		t.Fatalf("expected trimmed ReadFrogReasoning, got %q", cfg.ReadFrogReasoning)
+	}
 	if msg, err := NewEngine().TestConfig(t.Context(), cfg); err != nil || !strings.Contains(msg, "Read Frog") {
 		t.Fatalf("TestConfig = %q, %v", msg, err)
 	}

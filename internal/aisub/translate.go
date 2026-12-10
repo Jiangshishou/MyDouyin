@@ -53,7 +53,17 @@ func (t translator) translate(ctx context.Context, cues []Cue, preceding []strin
 		values, err = translateLLM(ctx, t.http, t.cfg, preceding, lines)
 	case TranslateReadFrog:
 		rf := readfrog.NewClient(t.cfg.ReadFrogAPIURL, t.cfg.ReadFrogToken, t.http)
-		values, err = rf.TranslateLines(ctx, t.cfg.TargetLang, t.cfg.ReadFrogModel, preceding, lines)
+		opts := readfrog.StreamOptions{
+			Model:     t.cfg.ReadFrogModel,
+			Reasoning: t.cfg.ReadFrogReasoning,
+		}
+		var vctx readfrog.VideoContext
+		if len(preceding) > 0 {
+			vctx.Description = strings.Join(preceding, " ")
+		}
+		rfCfg := readfrog.DefaultSubtitleConfig()
+		rfCfg.TargetLang = t.cfg.TargetLang
+		values, err = rf.TranslateVideoSubtitles(ctx, t.cfg.TargetLang, opts, vctx, lines, rfCfg, nil)
 	default:
 		in := make([]yt.SubtitleCue, len(lines))
 		for i, text := range lines {

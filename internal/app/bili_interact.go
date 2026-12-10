@@ -15,6 +15,7 @@ import (
 	"douyin/internal/bili"
 	"douyin/internal/hub"
 	"douyin/internal/media"
+	"douyin/internal/readfrog"
 )
 
 const biliProgressReportInterval = 15 * time.Second
@@ -86,6 +87,10 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 }
 
 func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
+	a.biliSelectSubtitleForce(bp, idx, false)
+}
+
+func (a *app) biliSelectSubtitleForce(bp *biliPlayer, idx int, forceRF bool) {
 	b := a.bili
 	if b == nil || b.svc == nil || bp == nil {
 		return
@@ -94,6 +99,7 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	if idx < 0 || idx >= len(bp.subtitles) {
 		bp.activeSubIdx = -1
 		bp.subCues = nil
+		bp.subTrans = nil
 		bp.subLoading = false
 		bp.subGen++
 		a.toast = "字幕已关闭"
@@ -102,12 +108,17 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	track := bp.subtitles[idx]
 	bp.activeSubIdx = idx
 	bp.subCues = nil
+	bp.subTrans = nil
 	bp.subLoading = true
 	bp.subGen++
 	gen, svc := bp.subGen, b.svc
 	a.toast = "字幕：" + track.Label
-	wantTrans := !a.subTranslateOff && !isChineseSubtitleLang(track.Lang) && a.rf.subTranslate && a.rfCanUseHostedTranslate()
+	useRF := forceRF || a.rfCanUseHostedTranslate()
 	targetLang := a.subtitleTranslateTarget()
+	if a.rfLoggedIn() {
+		targetLang = a.rfTargetLang()
+	}
+	wantTrans := forceRF || (!a.subTranslateOff && !rfLangMatchesTarget(track.Lang, targetLang))
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
@@ -123,23 +134,51 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 				return
 			}
 			bp.subCues = cues
-		})
-		if err != nil || !wantTrans || len(cues) == 0 {
-			return
-		}
-		tctx, tcancel := context.WithTimeout(context.Background(), 45*time.Second)
-		translated, terr := a.rfTranslateBiliCues(tctx, cues, targetLang, true)
-		tcancel()
-		if terr != nil {
-			return
-		}
-		a.post(func() {
-			if a.bili != b || b.player != bp || bp.subGen != gen {
-				return
+			bp.subTrans = nil
+			if wantTrans && len(cues) > 0 && useRF && a.rfLoggedIn() {
+				a.rfTranslateBiliCuesAsync(bp, cues, track.Lang, gen, forceRF)
 			}
-			bp.subCues = translated
 		})
 	}()
+}
+
+func (a *app) biliTranslateCurrentWithReadFrog(bp *biliPlayer) {
+	if bp == nil {
+		return
+	}
+	if !a.rfLoggedIn() {
+		a.toast = "请先在设置中登录 Read Frog 账号"
+		a.openReadFrogSettings()
+		return
+	}
+	a.subtitlesOff = false
+	a.subTranslateOff = false
+	a.setAISubEnabled(false, bp.aiSubKey())
+	if bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles) {
+		if bp.subLoading {
+			a.toast = "当前字幕正在加载，请稍候"
+			return
+		}
+		if len(bp.subCues) > 0 {
+			a.rfTranslateBiliCuesAsync(bp, bp.subCues, bp.subtitles[bp.activeSubIdx].Lang, bp.subGen, true)
+			return
+		}
+		a.biliSelectSubtitleForce(bp, bp.activeSubIdx, true)
+		return
+	}
+	if len(bp.subtitles) > 0 {
+		idx := 0
+		targetLang := a.rfTargetLang()
+		for i, tr := range bp.subtitles {
+			if !rfLangMatchesTarget(tr.Lang, targetLang) {
+				idx = i
+				break
+			}
+		}
+		a.biliSelectSubtitleForce(bp, idx, true)
+		return
+	}
+	a.rfTranscribeBili(bp)
 }
 
 func (bp *biliPlayer) aiSubKey() string {
@@ -177,7 +216,12 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 	} else if nativeActive {
 		label = "字幕 开"
 	}
-	btn := chip(c.Key("bili-subtitle"), label, active)
+	var btn ui.Element
+	if a.rfLoggedIn() {
+		btn = rfChip(c.Key("bili-subtitle"), label, active)
+	} else {
+		btn = chip(c.Key("bili-subtitle"), label, active)
+	}
 	btn.Label(tl("字幕"))
 	if btn.Clicked() {
 		bp.subtitleOpen = !bp.subtitleOpen
@@ -186,7 +230,17 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 		}
 	}
 	key := bp.aiSubKey()
-	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 184, func() {
+	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 210, func() {
+		if a.rfLoggedIn() {
+			a.rfPlayerMenuItems(c, "bili-sub", len(bp.subtitles) > 0, true, !a.aiSub.on && bp.rfActive,
+				func() { bp.subtitleOpen = false },
+				func() { a.biliTranslateCurrentWithReadFrog(bp) },
+				func() { a.rfTranscribeBili(bp) })
+			if len(bp.subtitles) > 0 || bp.rfActive {
+				a.rfDisplayModeRow(c, "bili-sub-rf-mode")
+			}
+			ui.Box(c).FillWidth().Height(1).Margin(3, 0, 3, 0).Background(ui.RGBA(255, 255, 255, 0.12))
+		}
 		if choice(c, "关闭字幕", !a.aiSub.on && !bp.rfActive && bp.activeSubIdx < 0).Clicked() {
 			bp.subtitleOpen = false
 			a.setAISubEnabled(false, key)
@@ -205,8 +259,10 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 				a.biliSelectSubtitle(bp, i)
 			}
 		}
-		if choice(c, "Read Frog AI 生成字幕", !a.aiSub.on && bp.rfActive).Clicked() {
-			a.rfTranscribeBili(bp)
+		if !a.rfLoggedIn() {
+			if choice(c, "Read Frog AI 生成字幕", !a.aiSub.on && bp.rfActive).Clicked() {
+				a.rfTranscribeBili(bp)
+			}
 		}
 		a.aiSubMenuItems(c, "bili-sub", key, func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })
 		a.subtitleSizeRow(c, "bili-sub-size")
@@ -221,22 +277,34 @@ func (a *app) biliSubtitleOverlay(c *ui.Context, bp *biliPlayer, at time.Duratio
 	if controlsVisible {
 		bottomInset = 78
 	}
-	if bp.rfActive && bp.rfLoading && len(bp.subCues) == 0 && bp.rfStatus != "" {
-		a.drawAISubStatus(c, "bili-rf", aisub.Status{Kind: aisub.StatusPreparing, Detail: bp.rfStatus}, bottomInset)
+	hasNative := !a.subtitlesOff && (bp.rfActive || bp.activeSubIdx >= 0) && len(bp.subCues) > 0
+	var orig, trans string
+	var hasCue bool
+	if hasNative {
+		orig, trans, hasCue = biliActiveCue(bp.subCues, bp.subTrans, at)
 	}
-	if (!bp.rfActive && bp.activeSubIdx < 0) || len(bp.subCues) == 0 {
+	if bp.rfStatus != "" {
+		a.rfDrawStatusBadge(c, "bili-rf", bp.rfStatus, bottomInset, stageH, hasCue)
+	}
+	if !hasCue {
 		return
 	}
-	text := bili.ActiveSubtitle(bp.subCues, at)
-	if text == "" {
-		return
+	forceMode := ""
+	if a.subTranslateOff {
+		forceMode = readfrog.DisplayOriginalOnly
 	}
-	ui.Row(c.Key("bili-sub-overlay")).Absolute().Left(32).Right(32).Bottom(bottomInset).
-		Justify(ui.Center).AlignItems(ui.End).PassThrough().ZIndex(18).Children(func() {
-		size := a.subtitleFont(stageH)
-		ui.Box(c).Padding(size*0.38, size*0.85).Radius(8).Background(ui.RGBA(0, 0, 0, 0.64)).PassThrough().Children(func() {
-			ui.Text(c, tl(text)).FontSize(size).FontWeight(600).TextColor(white).TextAlign(ui.Center).MaxLines(3).PassThrough()
-		})
+	a.rfDrawSubtitleCue(c, rfCueOverlayOpts{
+		key:               "bili-sub-overlay",
+		orig:              orig,
+		trans:             trans,
+		sidePad:           32,
+		baseBottom:        bottomInset,
+		controlsVisible:   controlsVisible,
+		controlsClearance: 50,
+		stageH:            stageH,
+		zIndex:            18,
+		radius:            8,
+		forceDisplayMode:  forceMode,
 	})
 }
 

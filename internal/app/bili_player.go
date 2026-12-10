@@ -286,6 +286,7 @@ type biliPlayer struct {
 	needLoginSubtitle bool
 	activeSubIdx      int
 	subCues           []bili.SubtitleCue
+	subTrans          []string
 	subLoading        bool
 	subGen            int
 	chapters          []bili.Chapter
@@ -922,6 +923,7 @@ func (a *app) biliPlayPart(idx int) {
 	bp.needLoginSubtitle = false
 	bp.activeSubIdx = -1
 	bp.subCues = nil
+	bp.subTrans = nil
 	bp.subGen++
 	if bp.rfCancel != nil {
 		bp.rfCancel()
@@ -2351,7 +2353,7 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 		biliBarNav: onOff(hasMulti, float32(70), 0), biliBarDrawer: onOff(a.theater, float32(61), 0),
 		biliBarChapters: onOff(hasChapters, chapterBarNeed(w), 0),
 		biliBarDanmaku:  36, biliBarQuality: 82,
-		biliBarSplit: 36, biliBarPip: 36, biliBarDownload: 36, biliBarStealth: 36, biliBarExt: 36, biliBarSpeed: 49, biliBarSubtitle: 49, biliBarDanmakuSet: 34, biliBarClear: 73,
+		biliBarSplit: 36, biliBarPip: 36, biliBarDownload: 36, biliBarStealth: 36, biliBarExt: 36, biliBarSpeed: 49, biliBarSubtitle: onOff(a.rfLoggedIn(), onOff(bp.rfActive, float32(96), float32(72)), float32(49)), biliBarDanmakuSet: 34, biliBarClear: 73,
 		biliBarSponsor: onOff(strings.TrimSpace(a.sponsor.server) != "", float32(49), 0),
 		biliBarAccel:   onOff(bp.pb.DASH != nil, float32(49), 0),
 		biliBarRotate:  onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),

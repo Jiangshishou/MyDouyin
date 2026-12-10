@@ -18,12 +18,14 @@ import (
 )
 
 type readFrogState struct {
-	session         readfrog.SessionData
-	account         *readfrog.AccountInfo
-	hosted          *readfrog.HostedStatus
-	usage           *readfrog.TranscriptUsage
-	subTranslate    bool
-	cloudTranscribe bool
+	session readfrog.SessionData
+	account *readfrog.AccountInfo
+	hosted  *readfrog.HostedStatus
+	usage   *readfrog.TranscriptUsage
+
+	cfg           readfrog.SubtitleConfig
+	cfgReady      bool
+	cfgCustomized bool
 
 	checking  bool
 	checkGen  int
@@ -71,27 +73,128 @@ func (a *app) rfClient() *readfrog.Client {
 	return readfrog.NewClient("", a.rf.session.SessionToken, a.rfHTTPClient())
 }
 
+func (a *app) rfEnsureConfig() {
+	if a.rf.cfgReady {
+		return
+	}
+	if a.rf.cfg == (readfrog.SubtitleConfig{}) {
+		a.rf.cfg = readfrog.DefaultSubtitleConfig()
+	} else {
+		a.rf.cfg = a.rf.cfg.Normalized()
+	}
+	a.rf.cfgReady = true
+}
+
+func (a *app) rfConfig() readfrog.SubtitleConfig {
+	a.rfEnsureConfig()
+	return a.rf.cfg.Normalized()
+}
+
+func (a *app) rfTouchConfig() {
+	a.rfEnsureConfig()
+	a.rf.cfg = a.rf.cfg.Normalized()
+	a.rf.cfgCustomized = true
+}
+
+func (a *app) rfEnableDefaultsOnLogin() {
+	a.rfEnsureConfig()
+	if a.rf.cfgCustomized {
+		return
+	}
+	a.rf.cfg.AutoTranslate = true
+	a.rf.cfg.AISegmentation = true
+	a.rf.cfg.ContextAware = true
+	a.rf.cfgCustomized = true
+}
+
 func (a *app) rfLoggedIn() bool {
 	return strings.TrimSpace(a.rf.session.SessionToken) != ""
 }
 
+func (a *app) rfAutoTranslateEnabled() bool {
+	return a.rfLoggedIn() && a.rfConfig().AutoTranslate
+}
+
 func (a *app) rfCanUseHostedTranslate() bool {
-	return a.rfLoggedIn()
+	return a.rfAutoTranslateEnabled()
 }
 
 func (a *app) rfCanUseCloudTranscribe() bool {
-	return a.rfLoggedIn() && a.rf.cloudTranscribe
+	return a.rfLoggedIn() && a.rfConfig().CloudTranscribe
+}
+
+func (a *app) rfTargetLang() string {
+	return a.rfConfig().TargetLang
+}
+
+func (a *app) rfSelectedModel() (*readfrog.HostedModel, string) {
+	modelID := strings.TrimSpace(a.rf.session.SelectedModel)
+	if modelID != "" && a.rf.hosted != nil {
+		for i := range a.rf.hosted.Models {
+			if a.rf.hosted.Models[i].ID == modelID {
+				return &a.rf.hosted.Models[i], modelID
+			}
+		}
+	}
+	return nil, modelID
+}
+
+func (a *app) rfSelectedReasoning(modelID string) string {
+	if a.rf.session.ModelReasoning == nil {
+		return ""
+	}
+	r := strings.TrimSpace(a.rf.session.ModelReasoning[modelID])
+	if r == "" || r == "default" {
+		return ""
+	}
+	return r
+}
+
+func (a *app) rfSetModelReasoning(modelID, effort string) {
+	effort = strings.TrimSpace(effort)
+	if effort == "default" {
+		effort = ""
+	}
+	if a.rf.session.ModelReasoning == nil {
+		if effort == "" {
+			return
+		}
+		a.rf.session.ModelReasoning = map[string]string{}
+	}
+	if effort == "" {
+		delete(a.rf.session.ModelReasoning, modelID)
+	} else {
+		a.rf.session.ModelReasoning[modelID] = effort
+	}
+	_ = readfrog.SaveSession(a.rfProfileDir(), a.rf.session)
+	a.rfSyncAISubFields()
+}
+
+func (a *app) rfStreamOptions() readfrog.StreamOptions {
+	m, modelID := a.rfSelectedModel()
+	tier := strings.TrimSpace(a.rf.session.ModelTier)
+	if m != nil && strings.TrimSpace(m.Tier) != "" {
+		tier = strings.TrimSpace(m.Tier)
+	}
+	return readfrog.StreamOptions{
+		Model:     modelID,
+		ModelTier: tier,
+		Reasoning: a.rfSelectedReasoning(modelID),
+	}
 }
 
 func (a *app) rfSyncAISubFields() {
+	modelID := strings.TrimSpace(a.rf.session.SelectedModel)
 	a.aiSub.cfg.ReadFrogToken = strings.TrimSpace(a.rf.session.SessionToken)
-	a.aiSub.cfg.ReadFrogModel = strings.TrimSpace(a.rf.session.SelectedModel)
+	a.aiSub.cfg.ReadFrogModel = modelID
+	a.aiSub.cfg.ReadFrogReasoning = a.rfSelectedReasoning(modelID)
 }
 
 func (a *app) initReadFrog() {
 	if a == nil {
 		return
 	}
+	a.rfEnsureConfig()
 	data, err := readfrog.LoadSession(a.rfProfileDir())
 	if err == nil {
 		a.rf.session = data
@@ -102,6 +205,9 @@ func (a *app) initReadFrog() {
 				Email:  data.Email,
 			}
 		}
+	}
+	if a.rfLoggedIn() {
+		a.rfEnableDefaultsOnLogin()
 	}
 	a.rfSyncAISubFields()
 	if a.rfLoggedIn() {
@@ -228,6 +334,7 @@ func (a *app) rfApplyAuthenticatedSession(token string, acc *readfrog.AccountInf
 		a.rf.session.Email = acc.Email
 	}
 	_ = readfrog.SaveSession(a.rfProfileDir(), a.rf.session)
+	a.rfEnableDefaultsOnLogin()
 	a.rfSyncAISubFields()
 	a.refreshReadFrogStatus(false)
 }
@@ -372,78 +479,6 @@ func (a *app) rfStatusSummary() string {
 		parts = append(parts, fmt.Sprintf("云端转录剩余 %d/%d 分钟", a.rf.usage.RemainingMinutes, a.rf.usage.LimitMinutes))
 	}
 	return strings.Join(parts, " · ")
-}
-
-func (a *app) readFrogSettingsRows(c *ui.Context, row func(string, string, func())) {
-	row("Read Frog 账号", a.rfStatusSummary(), func() {
-		ui.Row(c.Key("rf-acct-actions")).Wrap().Gap(6).Justify(ui.End).MaxWidth(260).Children(func() {
-			loginLbl := onOff(a.rfLoggedIn(), "切换账号", "登录 Read Frog")
-			if ui.Button(c.Key("rf-login-btn"), tl(loginLbl)).Clicked() {
-				a.rfOpenLoginDialog()
-			}
-			if a.rfLoggedIn() {
-				refLbl := onOff(a.rf.checking, "刷新中…", "刷新额度")
-				b := ui.Button(c.Key("rf-refresh-btn"), tl(refLbl))
-				if a.rf.checking {
-					b.Disabled(true)
-				} else if b.Clicked() {
-					a.refreshReadFrogStatus(true)
-				}
-				if ui.Button(c.Key("rf-logout-btn"), tl("退出")).Clicked() {
-					a.rfLogout()
-				}
-			}
-		})
-	})
-
-	if a.rfLoggedIn() {
-		type rfModelOpt struct {
-			id    string
-			label string
-		}
-		opts := []rfModelOpt{{id: "", label: "账号默认模型"}}
-		if a.rf.hosted != nil {
-			for _, m := range a.rf.hosted.Models {
-				if !m.Available {
-					continue
-				}
-				lbl := m.Name
-				if m.Tier == "advance" {
-					lbl += " (高级)"
-				}
-				opts = append(opts, rfModelOpt{id: m.ID, label: lbl})
-			}
-		}
-		if len(opts) == 1 && a.rf.session.SelectedModel != "" {
-			opts = append(opts, rfModelOpt{id: a.rf.session.SelectedModel, label: a.rf.session.SelectedModel})
-		}
-		labels := make([]string, len(opts))
-		cur := opts[0].label
-		for i, o := range opts {
-			labels[i] = o.label
-			if o.id == a.rf.session.SelectedModel {
-				cur = o.label
-			}
-		}
-		row("Read Frog 模型", "选择用于字幕翻译的 Read Frog 托管模型", func() {
-			if trSelect(c.Key("rf-model"), &cur, labels).Width(170).Label(tl("Read Frog 托管模型")).Changed() {
-				for _, o := range opts {
-					if o.label == cur {
-						a.rf.session.SelectedModel = o.id
-						_ = readfrog.SaveSession(a.rfProfileDir(), a.rf.session)
-						a.rfSyncAISubFields()
-						break
-					}
-				}
-			}
-		})
-		row("Read Frog 翻译自带字幕", "在 YouTube / B 站优先使用 Read Frog 账号额度翻译非中文字幕", func() {
-			ui.Switch(c.Key("rf-sub-tr"), &a.rf.subTranslate).Label(tl("优先用 Read Frog 翻译自带字幕"))
-		})
-		row("Read Frog 无字幕云端转录", "当 YouTube / B 站视频没有自带字幕时，自动用 Read Frog 账号云端识别音频生成双语字幕", func() {
-			ui.Switch(c.Key("rf-cloud-asr"), &a.rf.cloudTranscribe).Label(tl("无字幕自动启用 Read Frog 云端转录"))
-		})
-	}
 }
 
 func (a *app) readFrogLoginDialog(c *ui.Context) {
