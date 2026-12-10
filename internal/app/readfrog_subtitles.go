@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +48,10 @@ type rfBilingualCue struct {
 }
 
 type rfSlotJob struct {
+	app    *app
 	gen    int
 	cancel context.CancelFunc
+	sched  *readfrog.SubtitleScheduler
 	status string
 }
 
@@ -59,7 +63,7 @@ var (
 	rfTestClients = map[*app]*readfrog.Client{}
 )
 
-func (a *app) rfSubClient() *readfrog.Client {
+func (a *app) rfCloudClient() *readfrog.Client {
 	rfTTMu.Lock()
 	cl := rfTestClients[a]
 	rfTTMu.Unlock()
@@ -67,6 +71,35 @@ func (a *app) rfSubClient() *readfrog.Client {
 		return cl
 	}
 	return a.rfClient()
+}
+
+func (a *app) rfSubClient() *readfrog.Client {
+	rfTTMu.Lock()
+	cl := rfTestClients[a]
+	rfTTMu.Unlock()
+	if cl != nil {
+		return cl
+	}
+	if cp := a.rfActiveCustomProvider(); cp != nil {
+		return readfrog.NewCustomClient(*cp, a.rfHTTPClient())
+	}
+	return a.rfClient()
+}
+
+func rfResetInMemoryCaches(a *app) {
+	if a == nil {
+		return
+	}
+	a.rf.ytCache = nil
+	a.rf.biliCache = nil
+	prefix := fmt.Sprintf("%p:", a)
+	rfTTMu.Lock()
+	for k := range rfTTCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(rfTTCache, k)
+		}
+	}
+	rfTTMu.Unlock()
 }
 
 func rfIsChineseLang(lang string) bool {
@@ -188,16 +221,33 @@ func rfPutTTCache(a *app, key string, raw, trans []tiktok.SubtitleCue) {
 	}}
 }
 
-func rfStartTTJob(s *slot, cancel context.CancelFunc, status string) int {
+func rfStartTTJob(a *app, s *slot, cancel context.CancelFunc, status string) int {
 	rfTTMu.Lock()
-	defer rfTTMu.Unlock()
-	if prev := rfTTJobs[s]; prev != nil && prev.cancel != nil {
-		prev.cancel()
+	var prevCancel context.CancelFunc
+	var prevSched *readfrog.SubtitleScheduler
+	if prev := rfTTJobs[s]; prev != nil {
+		prevCancel = prev.cancel
+		prevSched = prev.sched
 	}
 	rfTTGen++
 	gen := rfTTGen
-	rfTTJobs[s] = &rfSlotJob{gen: gen, cancel: cancel, status: status}
+	rfTTJobs[s] = &rfSlotJob{app: a, gen: gen, cancel: cancel, status: status}
+	rfTTMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if prevSched != nil {
+		prevSched.Close()
+	}
 	return gen
+}
+
+func rfSetTTSched(s *slot, gen int, sched *readfrog.SubtitleScheduler) {
+	rfTTMu.Lock()
+	if job := rfTTJobs[s]; job != nil && job.gen == gen {
+		job.sched = sched
+	}
+	rfTTMu.Unlock()
 }
 
 func rfSetTTStatus(s *slot, gen int, status string) {
@@ -239,15 +289,247 @@ func (a *app) rfStopTTSession(s *slot) {
 	if s == nil {
 		return
 	}
+	var cancel context.CancelFunc
+	var sched *readfrog.SubtitleScheduler
 	rfTTMu.Lock()
 	if job := rfTTJobs[s]; job != nil {
-		if job.cancel != nil {
-			job.cancel()
-		}
+		cancel = job.cancel
+		sched = job.sched
 		delete(rfTTJobs, s)
 	}
 	rfTTMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if sched != nil {
+		sched.Close()
+	}
 	s.subTranslating = false
+}
+
+func (a *app) rfStopAllPlayerSessions() {
+	if a == nil {
+		return
+	}
+	if a.yt != nil && a.yt.player != nil {
+		a.rfStopYTSession(a.yt.player)
+	}
+	if a.bili != nil && a.bili.player != nil {
+		a.rfStopBiliSession(a.bili.player)
+	}
+	var slots []*slot
+	rfTTMu.Lock()
+	for s, job := range rfTTJobs {
+		if job != nil && (job.app == nil || job.app == a) {
+			slots = append(slots, s)
+		}
+	}
+	rfTTMu.Unlock()
+	for _, s := range slots {
+		a.rfStopTTSession(s)
+	}
+}
+
+func (a *app) rfUpdateYTPlayhead(yp *ytPlayer, at time.Duration) {
+	if a == nil || yp == nil || yp.rfSched == nil {
+		return
+	}
+	yp.rfSched.UpdatePlayhead(at.Milliseconds(), a.speedOf(modeYouTube))
+}
+
+func (a *app) rfUpdateBiliPlayhead(bp *biliPlayer, at time.Duration) {
+	if a == nil || bp == nil || bp.rfSched == nil {
+		return
+	}
+	bp.rfSched.UpdatePlayhead(at.Milliseconds(), a.speedOf(modeBili))
+}
+
+func (a *app) rfUpdateTTPlayhead(s *slot, at time.Duration) {
+	if a == nil || s == nil {
+		return
+	}
+	rfTTMu.Lock()
+	var sched *readfrog.SubtitleScheduler
+	if job := rfTTJobs[s]; job != nil {
+		sched = job.sched
+	}
+	rfTTMu.Unlock()
+	if sched != nil {
+		sched.UpdatePlayhead(at.Milliseconds(), a.speedOf(modeTikTok))
+	}
+}
+
+func (a *app) rfToggleActivePlayerSubtitles() {
+	if a == nil || !a.rfPluginEnabled() {
+		return
+	}
+	switch a.mode {
+	case modeYouTube:
+		if a.yt == nil || a.yt.player == nil {
+			return
+		}
+		yp := a.yt.player
+		if !a.subtitlesOff && (yp.rfActive || yp.activeSubIdx >= 0) {
+			a.subtitlesOff = true
+			a.toast = "字幕已隐藏"
+			return
+		}
+		a.subtitlesOff = false
+		if !yp.rfActive && yp.activeSubIdx < 0 && len(yp.subtitles) > 0 {
+			if a.rfPluginActiveFor("youtube") {
+				a.ytTranslateCurrentWithReadFrog(yp)
+			} else {
+				idx := pickYTSubtitleTrack(yp.subtitles)
+				if idx < 0 {
+					idx = 0
+				}
+				a.ytSelectSubtitle(yp, idx)
+			}
+			return
+		}
+		if !yp.rfActive && yp.activeSubIdx < 0 && len(yp.subtitles) == 0 && !yp.isLive() && a.rfLoggedIn() {
+			a.rfTranscribeYT(yp)
+			return
+		}
+		a.toast = "字幕已开启"
+	case modeBili:
+		if a.bili == nil || a.bili.player == nil {
+			return
+		}
+		bp := a.bili.player
+		if !a.subtitlesOff && (bp.rfActive || bp.activeSubIdx >= 0) {
+			a.subtitlesOff = true
+			a.toast = "字幕已隐藏"
+			return
+		}
+		a.subtitlesOff = false
+		if !bp.rfActive && bp.activeSubIdx < 0 && len(bp.subtitles) > 0 {
+			if a.rfPluginActiveFor("bilibili") {
+				a.biliTranslateCurrentWithReadFrog(bp)
+			} else {
+				a.biliSelectSubtitle(bp, 0)
+			}
+			return
+		}
+		if !bp.rfActive && bp.activeSubIdx < 0 && len(bp.subtitles) == 0 && a.rfLoggedIn() {
+			a.rfTranscribeBili(bp)
+			return
+		}
+		a.toast = "字幕已开启"
+	default:
+		if !a.isTikTok() || len(a.pages) == 0 {
+			return
+		}
+		p := a.cur()
+		if p == nil || p.idx < 0 || p.idx >= len(p.list) {
+			return
+		}
+		s := p.list[p.idx]
+		if !a.subtitlesOff && s != nil && len(s.subRawCues) > 0 {
+			a.subtitlesOff = true
+			a.toast = "字幕已隐藏"
+			return
+		}
+		a.subtitlesOff = false
+		if s != nil {
+			a.ensureSubtitle(s)
+		}
+		a.toast = "字幕已开启"
+	}
+}
+
+func (a *app) rfExportSRTMode(title, videoID string, cues []readfrog.SRTCue, mode string) string {
+	if a == nil {
+		return ""
+	}
+	if len(cues) == 0 {
+		a.toast = "暂无可导出的字幕"
+		return ""
+	}
+	dir, err := downloadsDir()
+	if err != nil {
+		a.toast = "导出字幕失败：" + err.Error()
+		return ""
+	}
+	suffix := readfrog.SRTModeTranslated
+	switch mode {
+	case readfrog.SRTModeOriginal:
+		suffix = readfrog.SRTModeOriginal
+	case readfrog.SRTModeBilingual:
+		suffix = readfrog.SRTModeBilingual
+	default:
+		mode = readfrog.SRTModeTranslated
+		suffix = readfrog.SRTModeTranslated
+	}
+	name := readfrog.SanitizeSRTFilename(title, videoID, suffix)
+	outPath := filepath.Join(dir, name)
+	transAbove := a.rfConfig().Style.TranslationPosition == readfrog.PosAbove
+	content := readfrog.BuildSRTWithMode(cues, mode, transAbove)
+	if strings.TrimSpace(content) == "" {
+		a.toast = "暂无可导出的字幕"
+		return ""
+	}
+	if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {
+		a.toast = "导出字幕失败：" + err.Error()
+		return ""
+	}
+	a.toast = fmt.Sprintf("已导出字幕：%s", name)
+	return outPath
+}
+
+func (a *app) rfExportSRT(title, videoID string, cues []readfrog.SRTCue, bilingual bool) string {
+	mode := readfrog.SRTModeTranslated
+	if bilingual {
+		mode = readfrog.SRTModeBilingual
+	}
+	return a.rfExportSRTMode(title, videoID, cues, mode)
+}
+
+func ytCuesToSRT(cues []yt.SubtitleCue) []readfrog.SRTCue {
+	out := make([]readfrog.SRTCue, 0, len(cues))
+	for _, c := range cues {
+		out = append(out, readfrog.SRTCue{
+			Start:      c.Start,
+			End:        c.End,
+			Text:       c.Text,
+			Translated: c.Translated,
+		})
+	}
+	return out
+}
+
+func biliCuesToSRT(cues []bili.SubtitleCue, trans []string) []readfrog.SRTCue {
+	out := make([]readfrog.SRTCue, 0, len(cues))
+	for i, c := range cues {
+		tr := ""
+		if i < len(trans) {
+			tr = trans[i]
+		}
+		out = append(out, readfrog.SRTCue{
+			Start:      c.From,
+			End:        c.To,
+			Text:       c.Text,
+			Translated: tr,
+		})
+	}
+	return out
+}
+
+func ttCuesToSRT(raw, trans []tiktok.SubtitleCue) []readfrog.SRTCue {
+	out := make([]readfrog.SRTCue, 0, len(raw))
+	for i, c := range raw {
+		tr := ""
+		if i < len(trans) {
+			tr = trans[i].Text
+		}
+		out = append(out, readfrog.SRTCue{
+			Start:      c.Start,
+			End:        c.End,
+			Text:       c.Text,
+			Translated: tr,
+		})
+	}
+	return out
 }
 
 func ytVideoContext(yp *ytPlayer, trackLang string) readfrog.VideoContext {
@@ -331,7 +613,7 @@ func (a *app) rfTranslateRawCues(
 		}
 		return out
 	}
-	if !a.rfLoggedIn() {
+	if !a.rfHasTranslationEngine() {
 		return toBilingual(cues), nil
 	}
 
@@ -344,6 +626,12 @@ func (a *app) rfTranslateRawCues(
 	cl := a.rfSubClient()
 
 	work := cues
+	if cfg.IsFilterNoise() {
+		work = readfrog.FilterNoiseCues(work)
+		if len(work) == 0 {
+			return nil, nil
+		}
+	}
 	if cfg.AISegmentation {
 		if onStatus != nil {
 			onStatus("Read Frog 正在智能断句…")
@@ -485,7 +773,7 @@ func (a *app) rfTranslateYTCuesWithProgress(
 	onStatus func(string),
 	onProgress func([]yt.SubtitleCue),
 ) ([]yt.SubtitleCue, error) {
-	if len(cues) == 0 || !a.rfLoggedIn() {
+	if len(cues) == 0 || !a.rfHasTranslationEngine() {
 		return cues, nil
 	}
 	res, err := a.rfTranslateRawCues(ctx, ytCuesToRaw(cues), vctx, targetLang, onStatus, func(snap []rfBilingualCue) {
@@ -515,7 +803,7 @@ func (a *app) rfTranslateBiliCuesWithProgress(
 	onStatus func(string),
 	onProgress func([]bili.SubtitleCue, []string),
 ) ([]bili.SubtitleCue, []string, error) {
-	if len(cues) == 0 || !a.rfLoggedIn() {
+	if len(cues) == 0 || !a.rfHasTranslationEngine() {
 		return cues, nil, nil
 	}
 	res, err := a.rfTranslateRawCues(ctx, biliCuesToRaw(cues), vctx, targetLang, onStatus, func(snap []rfBilingualCue) {
@@ -554,32 +842,275 @@ func (a *app) rfTranslateBiliCues(ctx context.Context, cues []bili.SubtitleCue, 
 	return outCues, nil
 }
 
-func (a *app) rfTranslateYTCuesAsync(yp *ytPlayer, cues []yt.SubtitleCue, trackLang string, gen int, force bool) {
-	y := a.yt
-	if y == nil || yp == nil || len(cues) == 0 || !a.rfLoggedIn() {
+type rfSchedReq struct {
+	ctx              context.Context
+	cancel           context.CancelFunc
+	platform         string
+	videoID          string
+	trackKey         string
+	targetLang       string
+	vctx             readfrog.VideoContext
+	cues             []readfrog.RawCue
+	alreadySegmented bool
+	playheadMs       int64
+	playbackRate     float64
+	isCurrent        func() bool
+	onSched          func(*readfrog.SubtitleScheduler)
+	onStatus         func(string)
+	onCues           func([]rfBilingualCue)
+	onFullDone       func([]rfBilingualCue)
+	onError          func(error)
+}
+
+func rfBuildBilingual(cues []readfrog.RawCue, trans []string) []rfBilingualCue {
+	out := make([]rfBilingualCue, len(cues))
+	for i, c := range cues {
+		tr := ""
+		if i < len(trans) {
+			tr = strings.TrimSpace(trans[i])
+		}
+		out[i] = rfBilingualCue{
+			StartMs:    c.StartMs,
+			EndMs:      c.EndMs,
+			Text:       strings.TrimSpace(c.Text),
+			Translated: tr,
+		}
+	}
+	return out
+}
+
+func rfFillTargetSelf(cues []readfrog.RawCue, trans []string, targetLang string) []string {
+	out := make([]string, len(cues))
+	for i, c := range cues {
+		if i < len(trans) && strings.TrimSpace(trans[i]) != "" {
+			out[i] = strings.TrimSpace(trans[i])
+			continue
+		}
+		txt := strings.TrimSpace(c.Text)
+		if txt != "" && rfTextMostlyTarget(txt, targetLang) {
+			out[i] = txt
+		}
+	}
+	return out
+}
+
+func rfAllCuesTranslated(cues []readfrog.RawCue, trans []string) bool {
+	for i, c := range cues {
+		if strings.TrimSpace(c.Text) == "" {
+			continue
+		}
+		if i >= len(trans) || strings.TrimSpace(trans[i]) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) rfRunScheduledTranslation(req rfSchedReq) {
+	cfg := a.rfConfig().Normalized()
+	targetLang := strings.TrimSpace(req.targetLang)
+	if targetLang == "" {
+		targetLang = cfg.TargetLang
+	}
+	workCues := append([]readfrog.RawCue(nil), req.cues...)
+	if cfg.IsFilterNoise() && !req.alreadySegmented {
+		workCues = readfrog.FilterNoiseCues(workCues)
+	}
+	if len(workCues) == 0 {
+		req.onStatus("")
+		req.onFullDone(nil)
 		return
 	}
-	if !force && !a.rfCanUseHostedTranslate() {
+
+	engineID, model, reasoning := a.rfEngineIdentity()
+	diskKey := readfrog.TranslationCacheKey(req.platform, req.videoID, req.trackKey, targetLang, engineID, model, reasoning, cfg, workCues)
+	profileDir := a.rfProfileDir()
+
+	var initialTrans []string
+	alreadySeg := req.alreadySegmented
+	if cached, ok := readfrog.LoadCachedTranslation(profileDir, diskKey); ok && len(cached.Cues) > 0 {
+		workCues = cached.Cues
+		initialTrans = rfFillTargetSelf(workCues, cached.Translations, targetLang)
+		alreadySeg = true
+		if rfAllCuesTranslated(workCues, initialTrans) {
+			req.onStatus("")
+			bi := rfBuildBilingual(workCues, initialTrans)
+			req.onCues(bi)
+			req.onFullDone(bi)
+			return
+		}
+	}
+
+	cl := a.rfSubClient()
+	opts := a.rfStreamOptions()
+
+	go func() {
+		if cfg.AISegmentation && !alreadySeg {
+			segKey := ""
+			if profileDir != "" {
+				segKey = readfrog.SegmentationCacheKey(req.platform, req.videoID, req.trackKey, req.vctx.Lang, workCues)
+			}
+			if segCached, ok := readfrog.LoadCachedSegmentation(profileDir, segKey); ok && len(segCached) > 0 {
+				workCues = segCached
+			} else if !readfrog.NeedsAISegmentation(workCues, req.vctx.Lang) {
+				if optCues := readfrog.OptimizeSubtitles(workCues, req.vctx.Lang); len(optCues) > 0 {
+					workCues = optCues
+				}
+				if profileDir != "" && segKey != "" {
+					_ = readfrog.SaveCachedSegmentation(profileDir, segKey, workCues)
+				}
+			} else {
+				if req.isCurrent() {
+					req.onStatus("Read Frog 正在智能断句…")
+				}
+				seg, _ := cl.SegmentCues(req.ctx, opts, req.vctx.Lang, workCues, func(msg string) {
+					if req.isCurrent() {
+						req.onStatus(msg)
+					}
+				})
+				if !req.isCurrent() || req.ctx.Err() != nil {
+					return
+				}
+				if len(seg) > 0 {
+					workCues = seg
+					if profileDir != "" && segKey != "" {
+						_ = readfrog.SaveCachedSegmentation(profileDir, segKey, workCues)
+					}
+				}
+			}
+		}
+
+		translations := rfFillTargetSelf(workCues, initialTrans, targetLang)
+		if !req.isCurrent() || req.ctx.Err() != nil {
+			return
+		}
+		req.onCues(rfBuildBilingual(workCues, translations))
+
+		if rfAllCuesTranslated(workCues, translations) {
+			if profileDir != "" {
+				_ = readfrog.SaveCachedTranslation(profileDir, diskKey, workCues, translations)
+			}
+			req.onStatus("")
+			req.onFullDone(rfBuildBilingual(workCues, translations))
+			return
+		}
+
+		vctx := req.vctx
+		sumKey := ""
+		if cfg.ContextAware && strings.TrimSpace(vctx.Summary) == "" && profileDir != "" {
+			sumKey = readfrog.ContextSummaryCacheKey(req.platform, req.videoID, vctx.Title, workCues)
+			if sumCached, ok := readfrog.LoadCachedContextSummary(profileDir, sumKey); ok && strings.TrimSpace(sumCached) != "" {
+				vctx.Summary = sumCached
+			}
+		}
+
+		if cfg.ContextAware && strings.TrimSpace(vctx.Summary) == "" {
+			req.onStatus("Read Frog 正在分析视频上下文…")
+		} else {
+			req.onStatus("Read Frog 正在翻译字幕…")
+		}
+
+		var (
+			sched        *readfrog.SubtitleScheduler
+			errOnce      sync.Once
+			saveMu       sync.Mutex
+			lastSave     time.Time
+			saveInFlight bool
+		)
+		sched = readfrog.NewSubtitleScheduler(cl, opts, targetLang, vctx, workCues, translations, cfg, func(_ []int, _ []string) {
+			if !req.isCurrent() || req.ctx.Err() != nil {
+				return
+			}
+			snap := rfFillTargetSelf(workCues, sched.TranslationsSnapshot(), targetLang)
+			bi := rfBuildBilingual(workCues, snap)
+			allDone := rfAllCuesTranslated(workCues, snap)
+			if allDone {
+				if profileDir != "" {
+					saveMu.Lock()
+					_ = readfrog.SaveCachedTranslation(profileDir, diskKey, workCues, snap)
+					saveMu.Unlock()
+				}
+				req.onCues(bi)
+				req.onStatus("")
+				req.onFullDone(bi)
+				return
+			}
+			if profileDir != "" {
+				saveMu.Lock()
+				shouldSave := !saveInFlight && time.Since(lastSave) >= 1500*time.Millisecond
+				if shouldSave {
+					saveInFlight = true
+					lastSave = time.Now()
+					cuesCopy := append([]readfrog.RawCue(nil), workCues...)
+					snapCopy := append([]string(nil), snap...)
+					go func() {
+						_ = readfrog.SaveCachedTranslation(profileDir, diskKey, cuesCopy, snapCopy)
+						saveMu.Lock()
+						saveInFlight = false
+						saveMu.Unlock()
+					}()
+				}
+				saveMu.Unlock()
+			}
+			req.onCues(bi)
+			if sched.PendingInWindow() == 0 {
+				req.onStatus("")
+			}
+		}, func(err error) {
+			if err == nil || req.ctx.Err() != nil || !req.isCurrent() {
+				return
+			}
+			errOnce.Do(func() {
+				req.onError(err)
+			})
+		})
+		if cfg.ContextAware && profileDir != "" && sumKey != "" {
+			sched.OnSummaryReady = func(summary string) {
+				if strings.TrimSpace(summary) == "" {
+					return
+				}
+				_ = readfrog.SaveCachedContextSummary(profileDir, sumKey, summary)
+			}
+		}
+		req.onSched(sched)
+		sched.UpdatePlayhead(req.playheadMs, req.playbackRate)
+		sched.Start(req.ctx)
+		if !req.isCurrent() || req.ctx.Err() != nil {
+			sched.Close()
+			return
+		}
+		if sched.PendingInWindow() == 0 {
+			req.onStatus("")
+		} else {
+			req.onStatus("Read Frog 正在翻译字幕…")
+		}
+	}()
+}
+
+func (a *app) rfTranslateYTCuesAsync(yp *ytPlayer, cues []yt.SubtitleCue, trackLang string, gen int, force bool) {
+	y := a.yt
+	if y == nil || yp == nil || len(cues) == 0 || !a.rfHasTranslationEngine() {
+		return
+	}
+	if !force && (!a.rfCanUseHostedTranslate() || !a.rfPluginActiveFor("youtube")) {
 		return
 	}
 	if force && a.rfConfig().Style.DisplayMode == readfrog.DisplayOriginalOnly {
 		a.rfTouchConfig()
 		a.rf.cfg.Style.DisplayMode = readfrog.DisplayBilingual
 	}
-	if yp.rfCancel != nil {
-		yp.rfCancel()
-		yp.rfCancel = nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), rfTranslateTimeout)
+	a.rfStopYTSession(yp)
+	ctx, cancel := context.WithCancel(context.Background())
 	yp.rfCancel = cancel
 	yp.rfStatus = "Read Frog 正在准备翻译…"
 	yp.rfErr = ""
 
 	targetLang := a.rfTargetLang()
 	vctx := ytVideoContext(yp, trackLang)
-	copied := append([]yt.SubtitleCue(nil), cues...)
-	cfg := a.rfConfig()
-	cacheKey := fmt.Sprintf("yt-tr:%s:%s:%s:%v:%v", yp.video.ID, trackLang, targetLang, cfg.AISegmentation, cfg.ContextAware)
+	cfg := a.rfConfig().Normalized()
+	engineID, model, reasoning := a.rfEngineIdentity()
+	cacheKey := fmt.Sprintf("yt-tr:%s:%s:%s:%s:%s:%s:%s:%v:%v:%v:%s",
+		yp.video.ID, trackLang, targetLang, engineID, model, reasoning, cfg.PromptPreset, cfg.AISegmentation, cfg.ContextAware, cfg.IsFilterNoise(), cfg.CustomSystemPrompt)
 	if cached, ok := a.rf.ytCache[cacheKey]; ok && len(cached) > 0 {
 		cancel()
 		yp.rfCancel = nil
@@ -588,67 +1119,101 @@ func (a *app) rfTranslateYTCuesAsync(yp *ytPlayer, cues []yt.SubtitleCue, trackL
 		return
 	}
 
-	go func() {
-		defer cancel()
-		translated, terr := a.rfTranslateYTCuesWithProgress(ctx, copied, vctx, targetLang, func(msg string) {
+	rawCues := ytCuesToRaw(cues)
+	playheadMs := yp.at().Milliseconds()
+	rate := a.speedOf(modeYouTube)
+	isCurrent := func() bool {
+		return ctx.Err() == nil && a.yt == y && y.player == yp && yp.subGen == gen
+	}
+
+	a.rfRunScheduledTranslation(rfSchedReq{
+		ctx:          ctx,
+		cancel:       cancel,
+		platform:     "youtube",
+		videoID:      yp.video.ID,
+		trackKey:     trackLang,
+		targetLang:   targetLang,
+		vctx:         vctx,
+		cues:         rawCues,
+		playheadMs:   playheadMs,
+		playbackRate: rate,
+		isCurrent:    isCurrent,
+		onSched: func(sched *readfrog.SubtitleScheduler) {
 			a.post(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
+				if isCurrent() {
+					yp.rfSched = sched
+				} else {
+					sched.Close()
+				}
+			})
+		},
+		onStatus: func(msg string) {
+			a.post(func() {
+				if isCurrent() {
 					yp.rfStatus = msg
 				}
 			})
-		}, func(partial []yt.SubtitleCue) {
+		},
+		onCues: func(bi []rfBilingualCue) {
+			converted := bilingualToYTCues(bi)
 			a.post(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
-					yp.subCues = partial
+				if isCurrent() {
+					yp.subCues = converted
 				}
 			})
-		})
-		a.post(func() {
-			if a.yt != y || y.player != yp || yp.subGen != gen {
-				return
-			}
-			yp.rfStatus = ""
-			yp.rfCancel = nil
-			if terr != nil {
-				if ctx.Err() == context.Canceled {
+		},
+		onFullDone: func(bi []rfBilingualCue) {
+			converted := bilingualToYTCues(bi)
+			a.post(func() {
+				if !isCurrent() {
 					return
 				}
+				yp.rfStatus = ""
+				yp.rfLoading = false
+				if len(converted) > 0 {
+					yp.subCues = converted
+					rfPutYTCache(&a.rf.ytCache, cacheKey, converted)
+				}
+			})
+		},
+		onError: func(terr error) {
+			a.post(func() {
+				if !isCurrent() {
+					return
+				}
+				yp.rfStatus = ""
+				yp.rfLoading = false
 				yp.rfErr = terr.Error()
 				a.toast = "Read Frog 翻译失败：" + terr.Error()
-				return
-			}
-			yp.subCues = translated
-			rfPutYTCache(&a.rf.ytCache, cacheKey, translated)
-		})
-	}()
+			})
+		},
+	})
 }
 
 func (a *app) rfTranslateBiliCuesAsync(bp *biliPlayer, cues []bili.SubtitleCue, trackLang string, gen int, force bool) {
 	b := a.bili
-	if b == nil || bp == nil || len(cues) == 0 || !a.rfLoggedIn() {
+	if b == nil || bp == nil || len(cues) == 0 || !a.rfHasTranslationEngine() {
 		return
 	}
-	if !force && !a.rfCanUseHostedTranslate() {
+	if !force && (!a.rfCanUseHostedTranslate() || !a.rfPluginActiveFor("bilibili")) {
 		return
 	}
 	if force && a.rfConfig().Style.DisplayMode == readfrog.DisplayOriginalOnly {
 		a.rfTouchConfig()
 		a.rf.cfg.Style.DisplayMode = readfrog.DisplayBilingual
 	}
-	if bp.rfCancel != nil {
-		bp.rfCancel()
-		bp.rfCancel = nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), rfTranslateTimeout)
+	a.rfStopBiliSession(bp)
+	ctx, cancel := context.WithCancel(context.Background())
 	bp.rfCancel = cancel
 	bp.rfStatus = "Read Frog 正在准备翻译…"
 	bp.rfErr = ""
 
 	targetLang := a.rfTargetLang()
 	vctx := biliVideoContext(bp, trackLang)
-	copied := append([]bili.SubtitleCue(nil), cues...)
-	cfg := a.rfConfig()
-	cacheKey := fmt.Sprintf("bili-tr:%s:%d:%s:%s:%v:%v", bp.video.BVID, bp.currentCID(), trackLang, targetLang, cfg.AISegmentation, cfg.ContextAware)
+	cfg := a.rfConfig().Normalized()
+	engineID, model, reasoning := a.rfEngineIdentity()
+	cacheKey := fmt.Sprintf("bili-tr:%s:%d:%s:%s:%s:%s:%s:%s:%v:%v:%v:%s",
+		bp.video.BVID, bp.currentCID(), trackLang, targetLang, engineID, model, reasoning, cfg.PromptPreset, cfg.AISegmentation, cfg.ContextAware, cfg.IsFilterNoise(), cfg.CustomSystemPrompt)
 	if cached, ok := a.rf.biliCache[cacheKey]; ok && len(cached) > 0 {
 		cancel()
 		bp.rfCancel = nil
@@ -658,48 +1223,84 @@ func (a *app) rfTranslateBiliCuesAsync(bp *biliPlayer, cues []bili.SubtitleCue, 
 		return
 	}
 
-	go func() {
-		defer cancel()
-		outCues, outTrans, terr := a.rfTranslateBiliCuesWithProgress(ctx, copied, vctx, targetLang, func(msg string) {
+	rawCues := biliCuesToRaw(cues)
+	playheadMs := bp.at().Milliseconds()
+	rate := a.speedOf(modeBili)
+	isCurrent := func() bool {
+		return ctx.Err() == nil && a.bili == b && b.player == bp && bp.subGen == gen
+	}
+
+	a.rfRunScheduledTranslation(rfSchedReq{
+		ctx:          ctx,
+		cancel:       cancel,
+		platform:     "bilibili",
+		videoID:      bp.video.BVID,
+		trackKey:     fmt.Sprintf("%d:%s", bp.currentCID(), trackLang),
+		targetLang:   targetLang,
+		vctx:         vctx,
+		cues:         rawCues,
+		playheadMs:   playheadMs,
+		playbackRate: rate,
+		isCurrent:    isCurrent,
+		onSched: func(sched *readfrog.SubtitleScheduler) {
 			a.post(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
+				if isCurrent() {
+					bp.rfSched = sched
+				} else {
+					sched.Close()
+				}
+			})
+		},
+		onStatus: func(msg string) {
+			a.post(func() {
+				if isCurrent() {
 					bp.rfStatus = msg
 				}
 			})
-		}, func(partialCues []bili.SubtitleCue, partialTrans []string) {
+		},
+		onCues: func(bi []rfBilingualCue) {
+			outCues, outTrans := bilingualToBiliCues(bi)
 			a.post(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
-					bp.subCues = partialCues
-					bp.subTrans = partialTrans
+				if isCurrent() {
+					bp.subCues = outCues
+					bp.subTrans = outTrans
 				}
 			})
-		})
-		a.post(func() {
-			if a.bili != b || b.player != bp || bp.subGen != gen {
-				return
-			}
-			bp.rfStatus = ""
-			bp.rfCancel = nil
-			if terr != nil {
-				if ctx.Err() == context.Canceled {
+		},
+		onFullDone: func(bi []rfBilingualCue) {
+			outCues, outTrans := bilingualToBiliCues(bi)
+			a.post(func() {
+				if !isCurrent() {
 					return
 				}
+				bp.rfStatus = ""
+				bp.rfLoading = false
+				if len(outCues) > 0 {
+					bp.subCues = outCues
+					bp.subTrans = outTrans
+					rfPutBiliCache(&a.rf.biliCache, cacheKey, outCues, outTrans)
+				}
+			})
+		},
+		onError: func(terr error) {
+			a.post(func() {
+				if !isCurrent() {
+					return
+				}
+				bp.rfStatus = ""
+				bp.rfLoading = false
 				bp.rfErr = terr.Error()
 				a.toast = "Read Frog 翻译失败：" + terr.Error()
-				return
-			}
-			bp.subCues = outCues
-			bp.subTrans = outTrans
-			rfPutBiliCache(&a.rf.biliCache, cacheKey, outCues, outTrans)
-		})
-	}()
+			})
+		},
+	})
 }
 
 func (a *app) rfTranslateTTCues(s *slot, trackURL string, cues []tiktok.SubtitleCue, trackLang string, force bool) {
-	if s == nil || len(cues) == 0 || !a.rfLoggedIn() {
+	if s == nil || len(cues) == 0 || !a.rfHasTranslationEngine() {
 		return
 	}
-	if !force && !a.rfCanUseHostedTranslate() {
+	if !force && (!a.rfCanUseHostedTranslate() || !a.rfPluginActiveFor("tiktok")) {
 		return
 	}
 	if force && a.rfConfig().Style.DisplayMode == readfrog.DisplayOriginalOnly {
@@ -708,8 +1309,10 @@ func (a *app) rfTranslateTTCues(s *slot, trackURL string, cues []tiktok.Subtitle
 	}
 
 	targetLang := a.rfTargetLang()
-	cfg := a.rfConfig()
-	cacheKey := fmt.Sprintf("tt-tr:%s:%s:%s:%v:%v", s.v.ID, trackURL, targetLang, cfg.AISegmentation, cfg.ContextAware)
+	cfg := a.rfConfig().Normalized()
+	engineID, model, reasoning := a.rfEngineIdentity()
+	cacheKey := fmt.Sprintf("tt-tr:%s:%s:%s:%s:%s:%s:%s:%v:%v:%v:%s",
+		s.v.ID, trackURL, targetLang, engineID, model, reasoning, cfg.PromptPreset, cfg.AISegmentation, cfg.ContextAware, cfg.IsFilterNoise(), cfg.CustomSystemPrompt)
 	if raw, trans, ok := rfGetTTCache(a, cacheKey); ok {
 		s.subRawCues = raw
 		s.subTransCues = trans
@@ -719,50 +1322,79 @@ func (a *app) rfTranslateTTCues(s *slot, trackURL string, cues []tiktok.Subtitle
 	}
 
 	a.rfStopTTSession(s)
-	ctx, cancel := context.WithTimeout(context.Background(), rfTranslateTimeout)
-	gen := rfStartTTJob(s, cancel, "Read Frog 正在准备翻译…")
+	ctx, cancel := context.WithCancel(context.Background())
+	gen := rfStartTTJob(a, s, cancel, "Read Frog 正在准备翻译…")
 	s.subTranslating = true
 	s.subTransFailed = false
 	vctx := ttVideoContext(s, trackLang)
-	copied := append([]tiktok.SubtitleCue(nil), cues...)
+	rawCues := ttCuesToRaw(cues)
+	playheadMs := s.at().Milliseconds()
+	rate := a.speedOf(modeTikTok)
+	isCurrent := func() bool {
+		return ctx.Err() == nil && rfTTJobCurrent(s, gen) && s.subLoadedURL == trackURL
+	}
 
-	go func() {
-		defer cancel()
-		res, terr := a.rfTranslateRawCues(ctx, ttCuesToRaw(copied), vctx, targetLang, func(msg string) {
+	a.rfRunScheduledTranslation(rfSchedReq{
+		ctx:          ctx,
+		cancel:       cancel,
+		platform:     "tiktok",
+		videoID:      s.v.ID,
+		trackKey:     trackURL,
+		targetLang:   targetLang,
+		vctx:         vctx,
+		cues:         rawCues,
+		playheadMs:   playheadMs,
+		playbackRate: rate,
+		isCurrent:    isCurrent,
+		onSched: func(sched *readfrog.SubtitleScheduler) {
+			if rfTTJobCurrent(s, gen) {
+				rfSetTTSched(s, gen, sched)
+			} else {
+				sched.Close()
+			}
+		},
+		onStatus: func(msg string) {
 			rfSetTTStatus(s, gen, msg)
 			a.post(func() {})
-		}, func(snap []rfBilingualCue) {
-			rawPart, transPart := bilingualToTTCues(snap)
+		},
+		onCues: func(bi []rfBilingualCue) {
+			rawPart, transPart := bilingualToTTCues(bi)
 			a.post(func() {
-				if !rfTTJobCurrent(s, gen) || s.subLoadedURL != trackURL {
+				if !isCurrent() {
 					return
 				}
 				s.subRawCues = rawPart
 				s.subTransCues = transPart
 			})
-		})
-		rawFinal, transFinal := bilingualToTTCues(res)
-		a.post(func() {
-			wasCurrent := rfTTJobCurrent(s, gen)
-			rfFinishTTJob(s, gen)
-			if !wasCurrent || s.subLoadedURL != trackURL {
-				return
-			}
-			s.subTranslating = false
-			if terr != nil {
-				if ctx.Err() == context.Canceled {
+		},
+		onFullDone: func(bi []rfBilingualCue) {
+			rawFinal, transFinal := bilingualToTTCues(bi)
+			a.post(func() {
+				if !isCurrent() {
 					return
 				}
+				rfSetTTStatus(s, gen, "")
+				s.subTranslating = false
+				s.subTransFailed = false
+				if len(rawFinal) > 0 {
+					s.subRawCues = rawFinal
+					s.subTransCues = transFinal
+					rfPutTTCache(a, cacheKey, rawFinal, transFinal)
+				}
+			})
+		},
+		onError: func(terr error) {
+			a.post(func() {
+				if !isCurrent() {
+					return
+				}
+				rfSetTTStatus(s, gen, "")
+				s.subTranslating = false
 				s.subTransFailed = true
 				a.toast = "Read Frog 翻译失败：" + terr.Error()
-				return
-			}
-			s.subRawCues = rawFinal
-			s.subTransCues = transFinal
-			s.subTransFailed = false
-			rfPutTTCache(a, cacheKey, rawFinal, transFinal)
-		})
-	}()
+			})
+		},
+	})
 }
 
 func (a *app) rfStopYTSession(yp *ytPlayer) {
@@ -773,6 +1405,10 @@ func (a *app) rfStopYTSession(yp *ytPlayer) {
 		yp.rfCancel()
 		yp.rfCancel = nil
 	}
+	if yp.rfSched != nil {
+		yp.rfSched.Close()
+		yp.rfSched = nil
+	}
 	yp.rfLoading = false
 	yp.rfStatus = ""
 	yp.rfErr = ""
@@ -782,6 +1418,9 @@ func (a *app) rfStopYTSession(yp *ytPlayer) {
 func (a *app) rfTranscribeYT(yp *ytPlayer) {
 	y := a.yt
 	if y == nil || yp == nil || yp.video.ID == "" {
+		return
+	}
+	if !a.rfPluginEnabled() {
 		return
 	}
 	if !a.rfLoggedIn() {
@@ -803,9 +1442,11 @@ func (a *app) rfTranscribeYT(yp *ytPlayer) {
 	gen := yp.subGen
 
 	targetLang := a.rfTargetLang()
-	wantTrans := !a.subTranslateOff
-	cfg := a.rfConfig()
-	cacheKey := fmt.Sprintf("yt:%s:%s:%v:%v:%v", yp.video.ID, targetLang, wantTrans, cfg.AISegmentation, cfg.ContextAware)
+	wantTrans := !a.subTranslateOff && a.rfHasTranslationEngine()
+	cfg := a.rfConfig().Normalized()
+	engineID, model, reasoning := a.rfEngineIdentity()
+	cacheKey := fmt.Sprintf("yt:%s:%s:%s:%s:%s:%v:%v:%v:%v",
+		yp.video.ID, targetLang, engineID, model, reasoning, wantTrans, cfg.AISegmentation, cfg.ContextAware, cfg.IsFilterNoise())
 	if cached, ok := a.rf.ytCache[cacheKey]; ok && len(cached) > 0 {
 		yp.rfActive = true
 		yp.subCues = append([]yt.SubtitleCue(nil), cached[0].cues...)
@@ -813,7 +1454,7 @@ func (a *app) rfTranscribeYT(yp *ytPlayer) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
 	yp.rfCancel = cancel
 	yp.rfActive = true
 	yp.rfLoading = true
@@ -823,54 +1464,64 @@ func (a *app) rfTranscribeYT(yp *ytPlayer) {
 	videoID := yp.video.ID
 	videoURL := readfrog.CanonicalYouTubeURL(videoID)
 	durSec := int(math.Ceil(yp.duration().Seconds()))
-	cl := a.rfSubClient()
+	clCloud := a.rfCloudClient()
+	profileDir := a.rfProfileDir()
+	transcriptKey := readfrog.TranscriptCacheKey("youtube", videoID, "")
 
 	go func() {
-		defer cancel()
-		for i := 0; durSec <= 0 && i < 12; i++ {
-			if ctx.Err() != nil {
+		var subs *readfrog.TranscriptSubtitles
+		if cachedSub, ok := readfrog.LoadCachedTranscript(profileDir, transcriptKey); ok && cachedSub != nil && len(cachedSub.Segments) > 0 {
+			subs = cachedSub
+		} else {
+			for i := 0; durSec <= 0 && i < 12; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+				a.call(func() {
+					if a.yt == y && y.player == yp && yp.subGen == gen {
+						durSec = int(math.Ceil(yp.duration().Seconds()))
+					}
+				})
+			}
+			if durSec <= 0 {
+				a.post(func() {
+					if a.yt != y || y.player != yp || yp.subGen != gen {
+						return
+					}
+					yp.rfLoading = false
+					yp.rfStatus = ""
+					yp.rfErr = "无法获取视频时长，暂不能启动 Read Frog 云端转录"
+					a.toast = yp.rfErr
+				})
 				return
 			}
-			time.Sleep(500 * time.Millisecond)
-			a.call(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
-					durSec = int(math.Ceil(yp.duration().Seconds()))
-				}
-			})
-		}
-		if durSec <= 0 {
-			a.post(func() {
-				if a.yt != y || y.player != yp || yp.subGen != gen {
-					return
-				}
-				yp.rfLoading = false
-				yp.rfStatus = ""
-				yp.rfErr = "无法获取视频时长，暂不能启动 Read Frog 云端转录"
-				a.toast = yp.rfErr
-			})
-			return
-		}
 
-		subs, err := cl.RequestVideoSubtitles(ctx, videoURL, durSec, "", func(msg string) {
-			a.post(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
-					yp.rfStatus = msg
-				}
+			var err error
+			subs, err = clCloud.RequestVideoSubtitles(ctx, videoURL, durSec, "", func(msg string) {
+				a.post(func() {
+					if a.yt == y && y.player == yp && yp.subGen == gen {
+						yp.rfStatus = msg
+					}
+				})
 			})
-		})
-		if err != nil {
-			a.post(func() {
-				if a.yt != y || y.player != yp || yp.subGen != gen {
-					return
-				}
-				yp.rfLoading = false
-				yp.rfStatus = ""
-				if ctx.Err() == nil {
-					yp.rfErr = err.Error()
-					a.toast = yp.rfErr
-				}
-			})
-			return
+			if err != nil {
+				a.post(func() {
+					if a.yt != y || y.player != yp || yp.subGen != gen {
+						return
+					}
+					yp.rfLoading = false
+					yp.rfStatus = ""
+					if ctx.Err() == nil {
+						yp.rfErr = err.Error()
+						a.toast = yp.rfErr
+					}
+				})
+				return
+			}
+			if profileDir != "" && subs != nil && len(subs.Segments) > 0 {
+				_ = readfrog.SaveCachedTranscript(profileDir, transcriptKey, subs)
+			}
 		}
 
 		cues := make([]yt.SubtitleCue, 0, len(subs.Segments))
@@ -888,10 +1539,14 @@ func (a *app) rfTranscribeYT(yp *ytPlayer) {
 
 		skipTrans := !wantTrans || rfLangMatchesTarget(subs.DetectedLanguage, targetLang) || len(cues) == 0
 		var vctx readfrog.VideoContext
+		var playheadMs int64
+		var rate float64
 		a.call(func() {
 			if a.yt == y && y.player == yp && yp.subGen == gen {
 				yp.subCues = cues
 				vctx = ytVideoContext(yp, subs.DetectedLanguage)
+				playheadMs = yp.at().Milliseconds()
+				rate = a.speedOf(modeYouTube)
 				if skipTrans {
 					yp.rfLoading = false
 					yp.rfStatus = ""
@@ -905,32 +1560,70 @@ func (a *app) rfTranscribeYT(yp *ytPlayer) {
 		if skipTrans {
 			return
 		}
-		translated, terr := a.rfTranslateYTCuesWithProgress(ctx, cues, vctx, targetLang, func(msg string) {
-			a.post(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
-					yp.rfStatus = msg
-				}
-			})
-		}, func(partial []yt.SubtitleCue) {
-			a.post(func() {
-				if a.yt == y && y.player == yp && yp.subGen == gen {
-					yp.subCues = partial
-				}
-			})
-		})
-		a.post(func() {
-			if a.yt != y || y.player != yp || yp.subGen != gen {
-				return
-			}
-			yp.rfLoading = false
-			yp.rfStatus = ""
-			if terr != nil {
-				yp.rfErr = terr.Error()
-				a.toast = "Read Frog 翻译失败，已保留原文字幕：" + terr.Error()
-				return
-			}
-			yp.subCues = translated
-			rfPutYTCache(&a.rf.ytCache, cacheKey, translated)
+		isCurrent := func() bool {
+			return ctx.Err() == nil && a.yt == y && y.player == yp && yp.subGen == gen
+		}
+		a.rfRunScheduledTranslation(rfSchedReq{
+			ctx:          ctx,
+			cancel:       cancel,
+			platform:     "youtube",
+			videoID:      videoID,
+			trackKey:     "cloud-asr",
+			targetLang:   targetLang,
+			vctx:         vctx,
+			cues:         ytCuesToRaw(cues),
+			playheadMs:   playheadMs,
+			playbackRate: rate,
+			isCurrent:    isCurrent,
+			onSched: func(sched *readfrog.SubtitleScheduler) {
+				a.post(func() {
+					if isCurrent() {
+						yp.rfSched = sched
+					} else {
+						sched.Close()
+					}
+				})
+			},
+			onStatus: func(msg string) {
+				a.post(func() {
+					if isCurrent() {
+						yp.rfStatus = msg
+					}
+				})
+			},
+			onCues: func(bi []rfBilingualCue) {
+				converted := bilingualToYTCues(bi)
+				a.post(func() {
+					if isCurrent() {
+						yp.subCues = converted
+					}
+				})
+			},
+			onFullDone: func(bi []rfBilingualCue) {
+				converted := bilingualToYTCues(bi)
+				a.post(func() {
+					if !isCurrent() {
+						return
+					}
+					yp.rfLoading = false
+					yp.rfStatus = ""
+					if len(converted) > 0 {
+						yp.subCues = converted
+						rfPutYTCache(&a.rf.ytCache, cacheKey, converted)
+					}
+				})
+			},
+			onError: func(terr error) {
+				a.post(func() {
+					if !isCurrent() {
+						return
+					}
+					yp.rfLoading = false
+					yp.rfStatus = ""
+					yp.rfErr = terr.Error()
+					a.toast = "Read Frog 翻译失败，已保留原文字幕：" + terr.Error()
+				})
+			},
 		})
 	}()
 }
@@ -943,6 +1636,10 @@ func (a *app) rfStopBiliSession(bp *biliPlayer) {
 		bp.rfCancel()
 		bp.rfCancel = nil
 	}
+	if bp.rfSched != nil {
+		bp.rfSched.Close()
+		bp.rfSched = nil
+	}
 	bp.rfLoading = false
 	bp.rfStatus = ""
 	bp.rfErr = ""
@@ -952,6 +1649,9 @@ func (a *app) rfStopBiliSession(bp *biliPlayer) {
 func (a *app) rfTranscribeBili(bp *biliPlayer) {
 	b := a.bili
 	if b == nil || bp == nil || bp.video.BVID == "" {
+		return
+	}
+	if !a.rfPluginEnabled() {
 		return
 	}
 	if !a.rfLoggedIn() {
@@ -976,9 +1676,11 @@ func (a *app) rfTranscribeBili(bp *biliPlayer) {
 
 	partNum := max(1, bp.partIdx+1)
 	targetLang := a.rfTargetLang()
-	wantTrans := !a.subTranslateOff
-	cfg := a.rfConfig()
-	cacheKey := fmt.Sprintf("bili:%s:%d:%s:%v:%v:%v", bp.video.BVID, cid, targetLang, wantTrans, cfg.AISegmentation, cfg.ContextAware)
+	wantTrans := !a.subTranslateOff && a.rfHasTranslationEngine()
+	cfg := a.rfConfig().Normalized()
+	engineID, model, reasoning := a.rfEngineIdentity()
+	cacheKey := fmt.Sprintf("bili:%s:%d:%s:%s:%s:%s:%v:%v:%v:%v",
+		bp.video.BVID, cid, targetLang, engineID, model, reasoning, wantTrans, cfg.AISegmentation, cfg.ContextAware, cfg.IsFilterNoise())
 	if cached, ok := a.rf.biliCache[cacheKey]; ok && len(cached) > 0 {
 		bp.rfActive = true
 		bp.subCues = append([]bili.SubtitleCue(nil), cached[0].cues...)
@@ -987,7 +1689,7 @@ func (a *app) rfTranscribeBili(bp *biliPlayer) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
 	bp.rfCancel = cancel
 	bp.rfActive = true
 	bp.rfLoading = true
@@ -997,54 +1699,64 @@ func (a *app) rfTranscribeBili(bp *biliPlayer) {
 	videoURL := readfrog.CanonicalBilibiliURL(bp.video.BVID, partNum)
 	mediaID := strconv.FormatInt(cid, 10)
 	durSec := int(math.Ceil(bp.duration().Seconds()))
-	cl := a.rfSubClient()
+	clCloud := a.rfCloudClient()
+	profileDir := a.rfProfileDir()
+	transcriptKey := readfrog.TranscriptCacheKey("bilibili", bp.video.BVID, mediaID)
 
 	go func() {
-		defer cancel()
-		for i := 0; durSec <= 0 && i < 12; i++ {
-			if ctx.Err() != nil {
+		var subs *readfrog.TranscriptSubtitles
+		if cachedSub, ok := readfrog.LoadCachedTranscript(profileDir, transcriptKey); ok && cachedSub != nil && len(cachedSub.Segments) > 0 {
+			subs = cachedSub
+		} else {
+			for i := 0; durSec <= 0 && i < 12; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+				a.call(func() {
+					if a.bili == b && b.player == bp && bp.subGen == gen {
+						durSec = int(math.Ceil(bp.duration().Seconds()))
+					}
+				})
+			}
+			if durSec <= 0 {
+				a.post(func() {
+					if a.bili != b || b.player != bp || bp.subGen != gen {
+						return
+					}
+					bp.rfLoading = false
+					bp.rfStatus = ""
+					bp.rfErr = "无法获取视频时长，暂不能启动 Read Frog 云端转录"
+					a.toast = bp.rfErr
+				})
 				return
 			}
-			time.Sleep(500 * time.Millisecond)
-			a.call(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
-					durSec = int(math.Ceil(bp.duration().Seconds()))
-				}
-			})
-		}
-		if durSec <= 0 {
-			a.post(func() {
-				if a.bili != b || b.player != bp || bp.subGen != gen {
-					return
-				}
-				bp.rfLoading = false
-				bp.rfStatus = ""
-				bp.rfErr = "无法获取视频时长，暂不能启动 Read Frog 云端转录"
-				a.toast = bp.rfErr
-			})
-			return
-		}
 
-		subs, err := cl.RequestVideoSubtitles(ctx, videoURL, durSec, mediaID, func(msg string) {
-			a.post(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
-					bp.rfStatus = msg
-				}
+			var err error
+			subs, err = clCloud.RequestVideoSubtitles(ctx, videoURL, durSec, mediaID, func(msg string) {
+				a.post(func() {
+					if a.bili == b && b.player == bp && bp.subGen == gen {
+						bp.rfStatus = msg
+					}
+				})
 			})
-		})
-		if err != nil {
-			a.post(func() {
-				if a.bili != b || b.player != bp || bp.subGen != gen {
-					return
-				}
-				bp.rfLoading = false
-				bp.rfStatus = ""
-				if ctx.Err() == nil {
-					bp.rfErr = err.Error()
-					a.toast = bp.rfErr
-				}
-			})
-			return
+			if err != nil {
+				a.post(func() {
+					if a.bili != b || b.player != bp || bp.subGen != gen {
+						return
+					}
+					bp.rfLoading = false
+					bp.rfStatus = ""
+					if ctx.Err() == nil {
+						bp.rfErr = err.Error()
+						a.toast = bp.rfErr
+					}
+				})
+				return
+			}
+			if profileDir != "" && subs != nil && len(subs.Segments) > 0 {
+				_ = readfrog.SaveCachedTranscript(profileDir, transcriptKey, subs)
+			}
 		}
 
 		cues := make([]bili.SubtitleCue, 0, len(subs.Segments))
@@ -1062,11 +1774,15 @@ func (a *app) rfTranscribeBili(bp *biliPlayer) {
 
 		skipTrans := !wantTrans || rfLangMatchesTarget(subs.DetectedLanguage, targetLang) || len(cues) == 0
 		var vctx readfrog.VideoContext
+		var playheadMs int64
+		var rate float64
 		a.call(func() {
 			if a.bili == b && b.player == bp && bp.subGen == gen {
 				bp.subCues = cues
 				bp.subTrans = nil
 				vctx = biliVideoContext(bp, subs.DetectedLanguage)
+				playheadMs = bp.at().Milliseconds()
+				rate = a.speedOf(modeBili)
 				if skipTrans {
 					bp.rfLoading = false
 					bp.rfStatus = ""
@@ -1080,34 +1796,72 @@ func (a *app) rfTranscribeBili(bp *biliPlayer) {
 		if skipTrans {
 			return
 		}
-		outCues, outTrans, terr := a.rfTranslateBiliCuesWithProgress(ctx, cues, vctx, targetLang, func(msg string) {
-			a.post(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
-					bp.rfStatus = msg
-				}
-			})
-		}, func(partialCues []bili.SubtitleCue, partialTrans []string) {
-			a.post(func() {
-				if a.bili == b && b.player == bp && bp.subGen == gen {
-					bp.subCues = partialCues
-					bp.subTrans = partialTrans
-				}
-			})
-		})
-		a.post(func() {
-			if a.bili != b || b.player != bp || bp.subGen != gen {
-				return
-			}
-			bp.rfLoading = false
-			bp.rfStatus = ""
-			if terr != nil {
-				bp.rfErr = terr.Error()
-				a.toast = "Read Frog 翻译失败，已保留原文字幕：" + terr.Error()
-				return
-			}
-			bp.subCues = outCues
-			bp.subTrans = outTrans
-			rfPutBiliCache(&a.rf.biliCache, cacheKey, outCues, outTrans)
+		isCurrent := func() bool {
+			return ctx.Err() == nil && a.bili == b && b.player == bp && bp.subGen == gen
+		}
+		a.rfRunScheduledTranslation(rfSchedReq{
+			ctx:          ctx,
+			cancel:       cancel,
+			platform:     "bilibili",
+			videoID:      bp.video.BVID,
+			trackKey:     mediaID + ":cloud-asr",
+			targetLang:   targetLang,
+			vctx:         vctx,
+			cues:         biliCuesToRaw(cues),
+			playheadMs:   playheadMs,
+			playbackRate: rate,
+			isCurrent:    isCurrent,
+			onSched: func(sched *readfrog.SubtitleScheduler) {
+				a.post(func() {
+					if isCurrent() {
+						bp.rfSched = sched
+					} else {
+						sched.Close()
+					}
+				})
+			},
+			onStatus: func(msg string) {
+				a.post(func() {
+					if isCurrent() {
+						bp.rfStatus = msg
+					}
+				})
+			},
+			onCues: func(bi []rfBilingualCue) {
+				outCues, outTrans := bilingualToBiliCues(bi)
+				a.post(func() {
+					if isCurrent() {
+						bp.subCues = outCues
+						bp.subTrans = outTrans
+					}
+				})
+			},
+			onFullDone: func(bi []rfBilingualCue) {
+				outCues, outTrans := bilingualToBiliCues(bi)
+				a.post(func() {
+					if !isCurrent() {
+						return
+					}
+					bp.rfLoading = false
+					bp.rfStatus = ""
+					if len(outCues) > 0 {
+						bp.subCues = outCues
+						bp.subTrans = outTrans
+						rfPutBiliCache(&a.rf.biliCache, cacheKey, outCues, outTrans)
+					}
+				})
+			},
+			onError: func(terr error) {
+				a.post(func() {
+					if !isCurrent() {
+						return
+					}
+					bp.rfLoading = false
+					bp.rfStatus = ""
+					bp.rfErr = terr.Error()
+					a.toast = "Read Frog 翻译失败，已保留原文字幕：" + terr.Error()
+				})
+			},
 		})
 	}()
 }
@@ -1186,8 +1940,11 @@ func (a *app) rfPlayerMenuItems(
 	canTranscribe, transcribeActive bool,
 	closeMenu, onTranslateNow, onTranscribe func(),
 ) {
-	if !a.rfLoggedIn() {
-		if canTranscribe {
+	if !a.rfPluginEnabled() {
+		return
+	}
+	if !a.rfHasTranslationEngine() {
+		if canTranscribe && a.rfLoggedIn() {
 			if choice(c.Key(keyPrefix+"-rf-gen"), "Read Frog AI 生成字幕", transcribeActive).Clicked() {
 				if closeMenu != nil {
 					closeMenu()
@@ -1196,6 +1953,12 @@ func (a *app) rfPlayerMenuItems(
 					onTranscribe()
 				}
 			}
+		}
+		if choice(c.Key(keyPrefix+"-rf-set"), "Read Frog 设置…", false).Clicked() {
+			if closeMenu != nil {
+				closeMenu()
+			}
+			a.openReadFrogSettings()
 		}
 		return
 	}
@@ -1207,12 +1970,46 @@ func (a *app) rfPlayerMenuItems(
 			onTranslateNow()
 		}
 	}
-	if canTranscribe && onTranscribe != nil {
+	if canTranscribe && onTranscribe != nil && a.rfLoggedIn() {
 		if choice(c.Key(keyPrefix+"-rf-gen"), "Read Frog AI 生成字幕", transcribeActive).Clicked() {
 			if closeMenu != nil {
 				closeMenu()
 			}
 			onTranscribe()
+		}
+	}
+}
+
+func (a *app) rfPlayerExtraMenuItems(
+	c *ui.Context,
+	keyPrefix string,
+	hasCues bool,
+	closeMenu, onSummary func(),
+	onExport func(bilingual bool),
+) {
+	if !a.rfPluginEnabled() {
+		return
+	}
+	if hasCues && onSummary != nil && a.rfHasTranslationEngine() {
+		if choice(c.Key(keyPrefix+"-rf-sum"), "Read Frog AI 视频总结", false).Clicked() {
+			if closeMenu != nil {
+				closeMenu()
+			}
+			onSummary()
+		}
+	}
+	if hasCues && onExport != nil {
+		if choice(c.Key(keyPrefix+"-rf-srt-bi"), "导出双语 SRT", false).Clicked() {
+			if closeMenu != nil {
+				closeMenu()
+			}
+			onExport(true)
+		}
+		if choice(c.Key(keyPrefix+"-rf-srt-tr"), "导出译文 SRT", false).Clicked() {
+			if closeMenu != nil {
+				closeMenu()
+			}
+			onExport(false)
 		}
 	}
 	if choice(c.Key(keyPrefix+"-rf-set"), "Read Frog 设置…", false).Clicked() {
@@ -1228,12 +2025,13 @@ func (a *app) rfDrawStatusBadge(c *ui.Context, keyPrefix, msg string, baseBottom
 	if msg == "" {
 		return
 	}
-	bottom := baseBottom
+	row := ui.Row(c.Key(keyPrefix + "-rf-status")).Absolute().Left(48).Right(48)
 	if hasActiveCue {
-		bottom = baseBottom + max(float32(58), stageH*0.11)
+		row.Top(18).AlignItems(ui.Start)
+	} else {
+		row.Bottom(baseBottom).AlignItems(ui.End)
 	}
-	ui.Row(c.Key(keyPrefix + "-rf-status")).Absolute().Left(48).Right(48).Bottom(bottom).
-		Justify(ui.Center).AlignItems(ui.End).PassThrough().ZIndex(18).Children(func() {
+	row.Justify(ui.Center).PassThrough().ZIndex(18).Children(func() {
 		ui.Row(c).Padding(5, 11).Gap(6).Radius(8).AlignItems(ui.Center).
 			Background(ui.RGBA(0, 0, 0, 0.68)).PassThrough().Children(func() {
 			if readFrogLogo != nil {
@@ -1275,6 +2073,9 @@ func (a *app) rfDrawSubtitleCue(c *ui.Context, opt rfCueOverlayOpts) {
 	}
 
 	style := a.rfConfig().Style
+	if !a.rfPluginEnabled() {
+		style = readfrog.DefaultSubtitleConfig().Style
+	}
 	mode := style.DisplayMode
 	if opt.forceDisplayMode != "" {
 		mode = opt.forceDisplayMode

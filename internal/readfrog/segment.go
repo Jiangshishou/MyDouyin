@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -106,11 +108,13 @@ CORRECT (the first over-long fragment stays unchanged; the brief "2" joins the n
 
 	DefaultSubtitlesSegmentationPrompt = "Re-segment these subtitles:\n\n{{input}}"
 
-	maxWordsNonCJK             = 15
-	maxCharsCJK                = 30
-	pauseTimeoutMs             = int64(1000)
-	minStandaloneCueDurationMs = int64(1000)
-	hostedSegmentationMaxChars = 28000
+	maxWordsNonCJK                = 15
+	maxCharsCJK                   = 30
+	pauseTimeoutMs                = int64(1000)
+	minStandaloneCueDurationMs    = int64(1000)
+	hostedSegmentationTargetChars = 6000
+	hostedSegmentationMaxChars    = 28000
+	maxSegmentationConcurrency    = 6
 )
 
 // RawCue represents a word- or segment-level subtitle fragment with millisecond timestamps.
@@ -120,9 +124,130 @@ type RawCue struct {
 	Text    string `json:"t"`
 }
 
-// SegmentCues runs Read Frog's AI smart segmentation on word/fragment cues with recursive chunk
-// splitting (>28,000 JSON chars), simplified VTT parsing, deterministic post-pass optimization,
-// and automatic fallback to OptimizeSubtitles on AI error.
+// NeedsAISegmentation reports whether cues appear fragmented or overlong and benefit from
+// AI smart segmentation, returning false for already well-formed sentence-level cues.
+func NeedsAISegmentation(cues []RawCue, lang string) bool {
+	cleaned := cleanCuesForSegmentation(cues)
+	if len(cleaned) == 0 {
+		return false
+	}
+	charLimit := usesCharLimit(lang, cleaned)
+	limit := maxWordsNonCJK
+	shortTextLimit := 2
+	if charLimit {
+		limit = maxCharsCJK
+		shortTextLimit = 4
+	}
+
+	var shortCount, punctCount, overlongCount int
+	for _, c := range cleaned {
+		dur := c.EndMs - c.StartMs
+		length := cueLength(c.Text, charLimit)
+		if dur < minStandaloneCueDurationMs || length <= shortTextLimit {
+			shortCount++
+		}
+		if endsWithSentencePunctuation(c.Text) {
+			punctCount++
+		}
+		if length > limit {
+			overlongCount++
+		}
+	}
+
+	n := float64(len(cleaned))
+	shortRatio := float64(shortCount) / n
+	punctRatio := float64(punctCount) / n
+	overlongRatio := float64(overlongCount) / n
+
+	if len(cleaned) >= 6 && shortRatio < 0.15 && overlongRatio < 0.10 && punctRatio >= 0.55 {
+		return false
+	}
+	return true
+}
+
+// splitCuesForSegmentation groups cues into chunks targeting targetChars JSON bytes,
+// preferring silence gaps (>1000ms) or sentence-ending punctuation within 70%-100% of targetChars.
+func splitCuesForSegmentation(cues []RawCue, targetChars int) [][]RawCue {
+	if len(cues) == 0 {
+		return nil
+	}
+	if targetChars <= 0 {
+		targetChars = hostedSegmentationTargetChars
+	}
+
+	itemSizes := make([]int, len(cues))
+	for i, c := range cues {
+		b, err := json.Marshal(c)
+		if err != nil {
+			itemSizes[i] = len(c.Text) + 32
+		} else {
+			itemSizes[i] = len(b)
+		}
+	}
+
+	minSplitChars := (targetChars * 70) / 100
+	var chunks [][]RawCue
+	for start := 0; start < len(cues); {
+		// Single over-long cue becomes its own standalone chunk.
+		if 2+itemSizes[start] > targetChars {
+			chunks = append(chunks, cues[start:start+1])
+			start++
+			continue
+		}
+
+		// Accumulate cues while keeping serialized JSON size <= targetChars.
+		cumSizes := make([]int, 0, len(cues)-start)
+		curBytes := 2 // "[]"
+		end := start
+		for end < len(cues) {
+			add := itemSizes[end]
+			if end > start {
+				add++ // comma
+			}
+			if curBytes+add > targetChars {
+				break
+			}
+			curBytes += add
+			cumSizes = append(cumSizes, curBytes)
+			end++
+		}
+
+		// If we consumed all remaining cues, emit the final chunk as-is.
+		if end >= len(cues) {
+			chunks = append(chunks, cues[start:end])
+			break
+		}
+
+		// Within the 70%..100% window, prefer splitting at a >1000ms silence gap, then sentence punctuation.
+		splitEnd := end
+		bestSilence := -1
+		bestPunct := -1
+		for k := start; k < end-1; k++ {
+			if cumSizes[k-start] < minSplitChars {
+				continue
+			}
+			if cues[k+1].StartMs-cues[k].EndMs > pauseTimeoutMs {
+				bestSilence = k + 1
+			}
+			if endsWithSentencePunctuation(cues[k].Text) {
+				bestPunct = k + 1
+			}
+		}
+		if bestSilence > start {
+			splitEnd = bestSilence
+		} else if bestPunct > start {
+			splitEnd = bestPunct
+		}
+
+		chunks = append(chunks, cues[start:splitEnd])
+		start = splitEnd
+	}
+	return chunks
+}
+
+// SegmentCues runs Read Frog's AI smart segmentation on word/fragment cues with boundary-aware
+// chunk splitting (~6,000 JSON chars), bounded concurrent execution (up to 6 workers),
+// simplified VTT parsing, deterministic post-pass optimization, and per-chunk fallback.
 func (c *Client) SegmentCues(ctx context.Context, opts StreamOptions, lang string, cues []RawCue, onStatus func(string)) ([]RawCue, error) {
 	cleaned := cleanCuesForSegmentation(cues)
 	if len(cleaned) == 0 {
@@ -132,20 +257,80 @@ func (c *Client) SegmentCues(ctx context.Context, opts StreamOptions, lang strin
 		onStatus("Read Frog 正在进行 AI 智能断句…")
 	}
 
-	segmented, err := c.segmentChunk(ctx, opts, lang, cleaned, onStatus)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	chunks := splitCuesForSegmentation(cleaned, hostedSegmentationTargetChars)
+	if len(chunks) <= 1 {
+		segmented, err := c.segmentChunk(ctx, opts, lang, cleaned)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if onStatus != nil {
+				onStatus("AI 智能断句暂不可用，已回退规则断句")
+			}
+			return OptimizeSubtitles(cleaned, lang), nil
 		}
-		if onStatus != nil {
-			onStatus("AI 智能断句暂不可用，已回退规则断句")
-		}
-		return OptimizeSubtitles(cleaned, lang), nil
+		return OptimizeSubtitles(segmented, lang), nil
 	}
-	return OptimizeSubtitles(segmented, lang), nil
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make([][]RawCue, len(chunks))
+	var nextIdx atomic.Int64
+	var failCount atomic.Int64
+	workers := len(chunks)
+	if workers > maxSegmentationConcurrency {
+		workers = maxSegmentationConcurrency
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if runCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(chunks) {
+					return
+				}
+				seg, err := c.segmentChunk(runCtx, opts, lang, chunks[idx])
+				if err != nil {
+					if ctx.Err() != nil {
+						cancel()
+						return
+					}
+					failCount.Add(1)
+					results[idx] = OptimizeSubtitles(chunks[idx], lang)
+					continue
+				}
+				results[idx] = seg
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if int(failCount.Load()) == len(chunks) && onStatus != nil {
+		onStatus("AI 智能断句暂不可用，已回退规则断句")
+	}
+
+	total := 0
+	for _, r := range results {
+		total += len(r)
+	}
+	assembled := make([]RawCue, 0, total)
+	for _, r := range results {
+		assembled = append(assembled, r...)
+	}
+	return OptimizeSubtitles(assembled, lang), nil
 }
 
-func (c *Client) segmentChunk(ctx context.Context, opts StreamOptions, lang string, chunk []RawCue, onStatus func(string)) ([]RawCue, error) {
+func (c *Client) segmentChunk(ctx context.Context, opts StreamOptions, lang string, chunk []RawCue) ([]RawCue, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -155,14 +340,14 @@ func (c *Client) segmentChunk(ctx context.Context, opts StreamOptions, lang stri
 	}
 	if len(payloadBytes) > hostedSegmentationMaxChars && len(chunk) > 1 {
 		mid := len(chunk) / 2
-		left, err := c.segmentChunk(ctx, opts, lang, chunk[:mid], onStatus)
+		left, err := c.segmentChunk(ctx, opts, lang, chunk[:mid])
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
 			}
 			left = OptimizeSubtitles(chunk[:mid], lang)
 		}
-		right, err := c.segmentChunk(ctx, opts, lang, chunk[mid:], onStatus)
+		right, err := c.segmentChunk(ctx, opts, lang, chunk[mid:])
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err

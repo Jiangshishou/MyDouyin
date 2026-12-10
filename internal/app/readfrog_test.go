@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,17 +203,20 @@ func TestReadFrogPlayerIconOverrideAndMenu(t *testing.T) {
 	tt := newTester(a)
 	tt.Frame()
 
-	// Signed out: native button label and no Read Frog menu redirect.
+	// Signed out: native button label and native menu (no Read Frog menu items).
 	if err := tt.Click("字幕：中文字幕"); err != nil {
 		t.Fatalf("signed-out subtitle click failed: %v", err)
 	}
 	tt.Frame()
-	if tt.HasText("Read Frog 翻译当前字幕") || tt.HasText("Read Frog 设置…") {
+	if !tt.HasText("自动译为中文") || !tt.HasText("关闭字幕") {
+		t.Fatalf("expected native menu items when signed out: %q", tt.Texts())
+	}
+	if tt.HasText("Read Frog 视频字幕") || tt.HasText("下载字幕") || tt.HasText("字幕设置") {
 		t.Fatalf("unexpected Read Frog menu items when signed out: %q", tt.Texts())
 	}
 	a.subtitleOpen = false
 
-	// Signed in: Read Frog menu controls appear and Read Frog 设置… opens standalone tab.
+	// Signed in & plugin enabled: clicking subtitle opens Read Frog 3-tier main menu without "学习".
 	a.rf.session = readfrog.SessionData{
 		SessionToken: "tok_player_1",
 		Name:         "FrogUser",
@@ -221,17 +227,42 @@ func TestReadFrogPlayerIconOverrideAndMenu(t *testing.T) {
 		t.Fatalf("signed-in subtitle click failed: %v", err)
 	}
 	tt.Frame()
-	for _, want := range []string{"Read Frog 翻译当前字幕", "Read Frog 设置…", "双语", "仅译文", "仅原文"} {
+	for _, want := range []string{"Read Frog 视频字幕", "AI 视频总结", "下载字幕", "字幕设置"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected %q in signed-in TikTok subtitle menu, texts=%q", want, tt.Texts())
+			t.Fatalf("expected %q in signed-in TikTok Read Frog main menu, texts=%q", want, tt.Texts())
 		}
 	}
-	if err := tt.Click("Read Frog 设置…"); err != nil {
-		t.Fatalf("click Read Frog 设置…: %v", err)
+	if tt.HasText("学习") {
+		t.Fatalf("forbidden menu item 学习 found in Read Frog popover: %q", tt.Texts())
+	}
+
+	// Clicking 字幕设置 → 更多设置… opens settingsReadFrog.
+	if err := tt.Click("字幕设置"); err != nil {
+		t.Fatalf("click 字幕设置: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("更多设置…"); err != nil {
+		t.Fatalf("click 更多设置…: %v", err)
 	}
 	tt.Frame()
 	if !a.settingsOpen || a.settingsPage != settingsReadFrog {
 		t.Fatalf("expected Read Frog settings tab to open, open=%v page=%v", a.settingsOpen, a.settingsPage)
+	}
+	a.settingsOpen = false
+	a.subtitleOpen = false
+
+	// Plugin disabled: 100% falls back to native menu even while signed in.
+	a.setRFPluginEnabled(false)
+	tt.Frame()
+	if err := tt.Click("字幕：中文字幕"); err != nil {
+		t.Fatalf("disabled-plugin subtitle click failed: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("自动译为中文") || !tt.HasText("关闭字幕") {
+		t.Fatalf("expected native menu fallback when plugin disabled, texts=%q", tt.Texts())
+	}
+	if tt.HasText("Read Frog 视频字幕") || tt.HasText("下载字幕") || tt.HasText("字幕设置") {
+		t.Fatalf("unexpected Read Frog menu items when plugin disabled: %q", tt.Texts())
 	}
 }
 
@@ -650,5 +681,1063 @@ func TestReadFrogLocalFontsWeightsAndQuotaDisplay(t *testing.T) {
 	}
 	if got.Style.Main.FontWeight != 500 || got.Style.Translation.FontWeight != 600 {
 		t.Fatalf("weights 500/600 did not round-trip: %+v", got.Style)
+	}
+}
+
+func TestReadFrogPluginToggle(t *testing.T) {
+	t.Parallel()
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 16),
+		settingsFile: sf,
+	})
+	a.loadSettings(sf)
+	a.initReadFrog()
+	tt := newTester(a)
+	tt.Frame()
+
+	// 1. Enabled by default: settingsReadFrog sidebar tab & AI sub Read Frog mode are visible.
+	a.openAISubSettings()
+	tt.Frame()
+	if !tt.HasText("Read Frog") {
+		t.Fatalf("expected Read Frog sidebar tab when plugin enabled, texts=%q", tt.Texts())
+	}
+	tvClickScrolled(t, a, tt, "字幕翻译方式")
+	tt.Frame()
+	if !tt.HasText("Read Frog 账号翻译") {
+		t.Fatalf("expected Read Frog 账号翻译 option when plugin enabled, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Read Frog 账号翻译"); err != nil {
+		t.Fatalf("select Read Frog 账号翻译: %v", err)
+	}
+	tt.Frame()
+	if a.aiSub.cfg.TranslateMode != aisub.TranslateReadFrog {
+		t.Fatalf("expected TranslateReadFrog, got %q", a.aiSub.cfg.TranslateMode)
+	}
+
+	// 2. Disable via Plugins page switch: hides settingsReadFrog tab, reverts aiSub TranslateMode, hides option.
+	a.openSettings(settingsPlugins)
+	tt.Frame()
+	tvClickScrolled(t, a, tt, "启用 Read Frog 插件开关")
+	tt.Frame()
+	if a.rfPluginEnabled() {
+		t.Fatal("expected Read Frog plugin disabled after toggling switch")
+	}
+	if a.aiSub.cfg.TranslateMode != aisub.TranslateFree {
+		t.Fatalf("expected TranslateMode reset to TranslateFree when plugin disabled, got %q", a.aiSub.cfg.TranslateMode)
+	}
+
+	a.openAISubSettings()
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "Read Frog") {
+		t.Fatalf("unexpected Read Frog sidebar tab when plugin disabled: %q", tt.Texts())
+	}
+	tvClickScrolled(t, a, tt, "字幕翻译方式")
+	tt.Frame()
+	if tt.HasText("Read Frog 账号翻译") {
+		t.Fatalf("unexpected Read Frog 账号翻译 option when plugin disabled: %q", tt.Texts())
+	}
+
+	// Disabling while on settingsReadFrog redirects back to settingsPlugins.
+	a.setRFPluginEnabled(true)
+	a.openReadFrogSettings()
+	tt.Frame()
+	a.setRFPluginEnabled(false)
+	tt.Frame()
+	if a.settingsPage != settingsPlugins {
+		t.Fatalf("expected redirect from settingsReadFrog to settingsPlugins, got %v", a.settingsPage)
+	}
+
+	// 3. Re-enable via Plugins page switch: restores sidebar tab and AI sub option.
+	tvClickScrolled(t, a, tt, "启用 Read Frog 插件开关")
+	tt.Frame()
+	if !a.rfPluginEnabled() {
+		t.Fatal("expected Read Frog plugin re-enabled")
+	}
+	a.openAISubSettings()
+	tt.Frame()
+	if !tt.HasText("Read Frog") {
+		t.Fatalf("expected Read Frog sidebar tab restored, texts=%q", tt.Texts())
+	}
+	tvClickScrolled(t, a, tt, "字幕翻译方式")
+	tt.Frame()
+	if !tt.HasText("Read Frog 账号翻译") {
+		t.Fatalf("expected Read Frog 账号翻译 restored, texts=%q", tt.Texts())
+	}
+}
+
+func TestReadFrogCustomProviderBYOKAndCRUD(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		authSeen []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		authSeen = append(authSeen, r.Header.Get("Authorization"))
+		mu.Unlock()
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sys := ""
+		user := ""
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sys = m.Content
+			} else if m.Role == "user" {
+				user = m.Content
+			}
+		}
+		var reply string
+		switch {
+		case strings.Contains(sys, "processes a video"):
+			reply = "# 标题\n\n这是 BYOK 生成的 AI 视频总结第一段。\n\n第二段要点。"
+		case strings.TrimSpace(user) == "OK":
+			reply = "OK"
+		default:
+			reply = "[1]\n自定义接口译文一\n[2]\n自定义接口译文二"
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": reply}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "settings.json")
+	s := &slot{
+		v: dy.Video{
+			ID:       "tt-byok-1",
+			Desc:     "BYOK Subtitle Demo",
+			PlayURL:  "https://example.com/byok.mp4",
+			Duration: 40 * time.Second,
+			Subtitles: []dy.SubtitleTrack{
+				{Lang: "en", Label: "English", URL: "https://example.com/byok.vtt"},
+			},
+		},
+		resume: 500 * time.Millisecond,
+		subRawCues: []tiktok.SubtitleCue{
+			{Start: 0, End: 2 * time.Second, Text: "Hello BYOK."},
+			{Start: 2 * time.Second, End: 4 * time.Second, Text: "Second line."},
+		},
+		subLoadedURL: "https://example.com/byok.vtt",
+		subTrack:     0,
+		subPicked:    true,
+	}
+	p := &page{title: "For You", list: []*slot{s}, done: true}
+	a := withRoots(&app{
+		pages:        []*page{p},
+		posted:       make(chan func(), 32),
+		settingsFile: sf,
+	})
+	a.loadSettings(sf)
+	a.initReadFrog()
+	a.switchMode(modeTikTok)
+	a.pages = []*page{p}
+	// Signed out of Read Frog account: must work solely via BYOK provider.
+	a.rf.session = readfrog.SessionData{}
+	a.rf.cfg.AISegmentation = false
+	a.rf.cfg.ContextAware = false
+	a.rf.cfg.Platforms.TikTok = readfrog.PlatformAuto
+	a.rfTouchConfig()
+
+	tt := newTester(a)
+	a.openReadFrogSettings()
+	tt.Frame()
+
+	// Add Provider via UI form & test connection.
+	tvClickScrolled(t, a, tt, "添加自定义 API")
+	tt.Frame()
+	if !a.rf.provFormOpen {
+		t.Fatal("expected custom provider form to open")
+	}
+	a.rf.provNameDraft = "MyBYOK"
+	a.rf.provProtoDraft = readfrog.ProtocolOpenAICompat
+	a.rf.provURLDraft = srv.URL + "/v1"
+	a.rf.provKeyDraft = "sk-byok-1"
+	a.rf.provModelDraft = "gpt-4o-mini"
+
+	tvClickScrolled(t, a, tt, "测试连接")
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return !a.rf.provTesting && a.rf.provTestOK
+	})
+	if !strings.Contains(a.rf.provTestMsg, "OK") {
+		t.Fatalf("unexpected test provider msg: %q", a.rf.provTestMsg)
+	}
+
+	tvClickScrolled(t, a, tt, "保存并启用")
+	tt.Frame()
+	if a.rf.provFormOpen || len(a.rf.providers) != 1 {
+		t.Fatalf("expected 1 saved provider and form closed, open=%v provs=%+v", a.rf.provFormOpen, a.rf.providers)
+	}
+	p1ID := a.rf.providers[0].ID
+	if a.rfConfig().ActiveProviderID != p1ID || !a.rfHasTranslationEngine() {
+		t.Fatalf("expected p1 active without hosted login: active=%q hasEngine=%v", a.rfConfig().ActiveProviderID, a.rfHasTranslationEngine())
+	}
+
+	// Edit provider 1 (scroll back up since the provider row sits above the collapsed form).
+	tt.Scroll(550, 200, 0, -600)
+	tt.Frame()
+	tvClickScrolled(t, a, tt, "编辑")
+	tt.Frame()
+	if a.rf.provEditID != p1ID {
+		t.Fatalf("expected edit ID %q, got %q", p1ID, a.rf.provEditID)
+	}
+	a.rf.provNameDraft = "MyBYOK-v2"
+	a.rf.provKeyDraft = "sk-byok-2"
+	a.rf.provModelDraft = "gpt-4o"
+	tvClickScrolled(t, a, tt, "保存并启用")
+	tt.Frame()
+	if a.rf.providers[0].Name != "MyBYOK-v2" || a.rf.providers[0].Model != "gpt-4o" {
+		t.Fatalf("provider edit did not persist: %+v", a.rf.providers[0])
+	}
+
+	// Add second provider & switch between p2 and p1.
+	a.rfBeginNewCustomProvider()
+	a.rf.provNameDraft = "SecondBYOK"
+	a.rf.provURLDraft = srv.URL + "/v1"
+	a.rf.provKeyDraft = "sk-second"
+	a.rf.provModelDraft = "deepseek-chat"
+	if !a.rfSaveCustomProvider(true) {
+		t.Fatal("failed saving second custom provider")
+	}
+	if len(a.rf.providers) != 2 || a.rfConfig().ActiveProviderID != a.rf.providers[1].ID {
+		t.Fatalf("expected second provider active, got %q / %+v", a.rfConfig().ActiveProviderID, a.rf.providers)
+	}
+	p2ID := a.rf.providers[1].ID
+	a.rfSelectProvider(p1ID)
+	if cp := a.rfActiveCustomProvider(); cp == nil || cp.ID != p1ID || cp.APIKey != "sk-byok-2" {
+		t.Fatalf("expected switched back to p1, got %+v", cp)
+	}
+
+	// Translate TikTok subtitles & generate AI video summary without Read Frog login.
+	a.settingsOpen = false
+	a.rfTranslateTTCues(s, s.subLoadedURL, s.subRawCues, "en", true)
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return !s.subTranslating && len(s.subTransCues) == 2 && s.subTransCues[1].Text == "自定义接口译文二"
+	})
+	if !tt.HasText("自定义接口译文一") {
+		t.Fatalf("expected BYOK translated cue rendered, texts=%q", tt.Texts())
+	}
+
+	a.rfOpenVideoSummary("tiktok", s.v.ID, s.v.Desc, ttCuesToRaw(s.subRawCues))
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return !a.rf.summaryLoading && strings.Contains(a.rf.summaryText, "第一段")
+	})
+	if !tt.HasText("这是 BYOK 生成的 AI 视频总结第一段。") || tt.HasText("# 标题") {
+		t.Fatalf("unexpected BYOK video summary UI text: %q", tt.Texts())
+	}
+	a.rfCloseSummaryDialog()
+
+	mu.Lock()
+	sawAuth := append([]string(nil), authSeen...)
+	mu.Unlock()
+	foundUpdatedKey := false
+	for _, h := range sawAuth {
+		if h == "Bearer sk-byok-2" {
+			foundUpdatedKey = true
+			break
+		}
+	}
+	if !foundUpdatedKey {
+		t.Fatalf("expected mock server to receive Bearer sk-byok-2, saw=%v", sawAuth)
+	}
+
+	// Delete both providers and verify disk persistence & fallback to no active engine.
+	a.rfDeleteCustomProvider(p1ID)
+	if a.rfConfig().ActiveProviderID != "" || a.rfHasTranslationEngine() {
+		t.Fatalf("expected active provider cleared when deleted, active=%q hasEngine=%v", a.rfConfig().ActiveProviderID, a.rfHasTranslationEngine())
+	}
+	a.rfDeleteCustomProvider(p2ID)
+	loadedProvs, err := readfrog.LoadProviders(dir)
+	if err != nil || len(loadedProvs) != 0 {
+		t.Fatalf("expected 0 providers persisted after deletion, got %+v, %v", loadedProvs, err)
+	}
+}
+
+func TestReadFrogFullConfigPersistenceRoundTrip(t *testing.T) {
+	t.Parallel()
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	falseVal := false
+
+	a := &app{settingsFile: sf}
+	a.rf.cfg = readfrog.SubtitleConfig{
+		PluginEnabled:      &falseVal,
+		ActiveProviderID:   "custom-oai-1",
+		AutoTranslate:      true,
+		CloudTranscribe:    false,
+		AISegmentation:     true,
+		ContextAware:       true,
+		FilterNoise:        &falseVal,
+		TargetLang:         "ja",
+		PromptPreset:       readfrog.PromptPrecisionRewrite,
+		CustomSystemPrompt: "Custom Sys {{targetLanguage}}",
+		CustomUserPrompt:   "Custom User {{webTitle}} {{videoSummary}} {{input}}",
+		GlossaryEnabled:    true,
+		Glossary: []readfrog.GlossaryTerm{
+			{Source: "Read Frog", KeepOriginal: true},
+			{Source: "Transformer", Target: "变换器"},
+		},
+		Platforms: readfrog.PlatformModes{
+			YouTube:  readfrog.PlatformAuto,
+			Bilibili: readfrog.PlatformOff,
+			TikTok:   readfrog.PlatformManual,
+		},
+		BatchMaxItems:     12,
+		BatchMaxChars:     2400,
+		Concurrency:       5,
+		RequestRate:       12,
+		RequestTimeoutSec: 60,
+		LookAheadSec:      120,
+		Style:             readfrog.DefaultSubtitleConfig().Style,
+	}
+	a.rfTouchConfig()
+	if err := a.flushSettings(); err != nil {
+		t.Fatalf("flushSettings(precision-rewrite): %v", err)
+	}
+
+	b := &app{}
+	b.loadSettings(sf)
+	got := b.rfConfig()
+	if got.IsPluginEnabled() {
+		t.Fatal("expected PluginEnabled=false to round-trip")
+	}
+	if got.IsFilterNoise() {
+		t.Fatal("expected FilterNoise=false to round-trip")
+	}
+	if got.ActiveProviderID != "custom-oai-1" || got.PromptPreset != readfrog.PromptPrecisionRewrite {
+		t.Fatalf("ActiveProviderID/PromptPreset mismatch: %+v", got)
+	}
+	if !got.GlossaryEnabled || len(got.Glossary) != 2 || !got.Glossary[0].KeepOriginal || got.Glossary[1].Target != "变换器" {
+		t.Fatalf("Glossary mismatch: %+v", got.Glossary)
+	}
+	if got.Platforms.YouTube != readfrog.PlatformAuto || got.Platforms.Bilibili != readfrog.PlatformOff || got.Platforms.TikTok != readfrog.PlatformManual {
+		t.Fatalf("Platforms mismatch: %+v", got.Platforms)
+	}
+	if got.Concurrency != 5 || got.RequestRate != 12 || got.RequestTimeoutSec != 60 || got.LookAheadSec != 120 || got.BatchMaxItems != 12 || got.BatchMaxChars != 2400 {
+		t.Fatalf("Scheduler/batch params mismatch: %+v", got)
+	}
+	if got.CustomSystemPrompt != "Custom Sys {{targetLanguage}}" || got.CustomUserPrompt != "Custom User {{webTitle}} {{videoSummary}} {{input}}" {
+		t.Fatalf("Custom prompt fields mismatch: %q / %q", got.CustomSystemPrompt, got.CustomUserPrompt)
+	}
+
+	// Verify PromptCustom + PluginEnabled=true round-trip as well.
+	trueVal := true
+	b.rf.cfg.PluginEnabled = &trueVal
+	b.rf.cfg.PromptPreset = readfrog.PromptCustom
+	b.rfTouchConfig()
+	b.settingsFile = sf
+	if err := b.flushSettings(); err != nil {
+		t.Fatalf("flushSettings(custom): %v", err)
+	}
+	c := &app{}
+	c.loadSettings(sf)
+	got2 := c.rfConfig()
+	if !got2.IsPluginEnabled() || got2.PromptPreset != readfrog.PromptCustom {
+		t.Fatalf("expected PluginEnabled=true + PromptCustom, got enabled=%v preset=%q", got2.IsPluginEnabled(), got2.PromptPreset)
+	}
+}
+
+func TestReadFrogDiskCacheHitAndClear(t *testing.T) {
+	t.Parallel()
+	var rpcCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcCalls.Add(1)
+		b, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": "[1]\n缓存第一句\n[2]\n缓存第二句"}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "settings.json")
+	prov := readfrog.CustomProvider{
+		ID:       "cache-oai",
+		Name:     "CacheOAI",
+		Protocol: readfrog.ProtocolOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-cache",
+		Model:    "gpt-4o-mini",
+	}
+
+	makeApp := func() (*app, *slot, *ui.Tester) {
+		s := &slot{
+			v: dy.Video{
+				ID:       "tt-cache-1",
+				Desc:     "Cache Demo",
+				PlayURL:  "https://example.com/cache.mp4",
+				Duration: 30 * time.Second,
+				Subtitles: []dy.SubtitleTrack{
+					{Lang: "en", Label: "English", URL: "https://example.com/cache.vtt"},
+				},
+			},
+			subRawCues: []tiktok.SubtitleCue{
+				{Start: 0, End: 2 * time.Second, Text: "Cache line one."},
+				{Start: 2 * time.Second, End: 4 * time.Second, Text: "Cache line two."},
+			},
+			subLoadedURL: "https://example.com/cache.vtt",
+			subTrack:     0,
+			subPicked:    true,
+		}
+		p := &page{title: "For You", list: []*slot{s}, done: true}
+		a := withRoots(&app{
+			pages:        []*page{p},
+			posted:       make(chan func(), 32),
+			settingsFile: sf,
+		})
+		a.switchMode(modeTikTok)
+		a.pages = []*page{p}
+		a.rf.providers = []readfrog.CustomProvider{prov}
+		a.rf.cfg = readfrog.DefaultSubtitleConfig()
+		a.rf.cfg.ActiveProviderID = prov.ID
+		a.rf.cfg.AISegmentation = false
+		a.rf.cfg.ContextAware = false
+		a.rf.cfg.Platforms.TikTok = readfrog.PlatformAuto
+		a.rfTouchConfig()
+		return a, s, newTester(a)
+	}
+
+	// 1. First translation writes disk cache under <profileDir>/readfrog-cache.
+	a1, s1, tt1 := makeApp()
+	a1.rfTranslateTTCues(s1, s1.subLoadedURL, s1.subRawCues, "en", true)
+	rfDrainPostedUntil(t, a1, tt1, 5*time.Second, func() bool {
+		return !s1.subTranslating && len(s1.subTransCues) == 2 && s1.subTransCues[1].Text == "缓存第二句"
+	})
+	if rpcCalls.Load() != 1 {
+		t.Fatalf("expected 1 RPC call on cold cache, got %d", rpcCalls.Load())
+	}
+	cacheDir := filepath.Join(dir, "readfrog-cache")
+	if fi, err := os.Stat(cacheDir); err != nil || !fi.IsDir() {
+		t.Fatalf("expected %s directory created: %v", cacheDir, err)
+	}
+	if cnt, sz := readfrog.CacheStats(dir); cnt != 1 || sz <= 0 {
+		t.Fatalf("expected 1 disk cache file, got cnt=%d size=%d", cnt, sz)
+	}
+
+	// 2. Second translation on a fresh app (no in-memory cache) hits disk cache with 0 RPC calls.
+	rpcCalls.Store(0)
+	a2, s2, tt2 := makeApp()
+	a2.rfTranslateTTCues(s2, s2.subLoadedURL, s2.subRawCues, "en", true)
+	rfDrainPostedUntil(t, a2, tt2, 5*time.Second, func() bool {
+		return !s2.subTranslating && len(s2.subTransCues) == 2 && s2.subTransCues[1].Text == "缓存第二句"
+	})
+	if rpcCalls.Load() != 0 {
+		t.Fatalf("expected 0 RPC calls on disk cache hit, got %d", rpcCalls.Load())
+	}
+
+	// 3. Clearing disk cache empties <profileDir>/readfrog-cache.
+	a2.rfClearDiskCache()
+	if cnt, sz := readfrog.CacheStats(dir); cnt != 0 || sz != 0 {
+		t.Fatalf("expected empty cache after rfClearDiskCache, got cnt=%d size=%d", cnt, sz)
+	}
+	if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
+		t.Fatalf("expected cache directory removed, stat err=%v", err)
+	}
+}
+
+func TestReadFrogSummaryDialogAndDiskCache(t *testing.T) {
+	t.Parallel()
+	var sumCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := sumCalls.Add(1)
+		b, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": fmt.Sprintf("# Ignored\n\n第 %d 次摘要第一段。\n\n核心要点第二段。", n)}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 16),
+		settingsFile: sf,
+	})
+	a.rf.providers = []readfrog.CustomProvider{{
+		ID:       "sum-oai",
+		Name:     "SumOAI",
+		Protocol: readfrog.ProtocolOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-sum",
+		Model:    "gpt-4o-mini",
+	}}
+	a.rf.cfg = readfrog.DefaultSubtitleConfig()
+	a.rf.cfg.ActiveProviderID = "sum-oai"
+	a.rfTouchConfig()
+
+	tt := newTester(a)
+	cues := []readfrog.RawCue{
+		{StartMs: 0, EndMs: 2000, Text: "Introduction to Go."},
+		{StartMs: 2000, EndMs: 5000, Text: "Concurrency primitives."},
+	}
+
+	// First open triggers async summary generation and persists to disk cache.
+	a.rfOpenVideoSummary("youtube", "vid-sum-1", "Go Concurrency", cues)
+	tt.Frame()
+	if !a.rf.summaryOpen || !tt.HasText("AI 视频总结") || !tt.HasText("正在结合全片字幕生成 AI 视频总结…") {
+		t.Fatalf("expected summary loading dialog, open=%v texts=%q", a.rf.summaryOpen, tt.Texts())
+	}
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return !a.rf.summaryLoading && strings.Contains(a.rf.summaryText, "第 1 次摘要第一段。")
+	})
+	if !tt.HasText("第 1 次摘要第一段。") || !tt.HasText("核心要点第二段。") {
+		t.Fatalf("expected summary text rendered, texts=%q", tt.Texts())
+	}
+	if sumCalls.Load() != 1 {
+		t.Fatalf("expected 1 summary API call, got %d", sumCalls.Load())
+	}
+
+	// Close & reopen hits disk cache without a new API request.
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("click close summary dialog: %v", err)
+	}
+	tt.Frame()
+	if a.rf.summaryOpen {
+		t.Fatal("expected summary dialog closed")
+	}
+
+	a.rfOpenVideoSummary("youtube", "vid-sum-1", "Go Concurrency", cues)
+	tt.Frame()
+	if a.rf.summaryLoading || !tt.HasText("第 1 次摘要第一段。") {
+		t.Fatalf("expected instant disk-cached summary on reopen, loading=%v texts=%q", a.rf.summaryLoading, tt.Texts())
+	}
+	if sumCalls.Load() != 1 {
+		t.Fatalf("expected summary disk cache hit (1 call total), got %d", sumCalls.Load())
+	}
+
+	// Regenerate button forces a fresh API request.
+	if err := tt.Click("重新生成"); err != nil {
+		t.Fatalf("click 重新生成: %v", err)
+	}
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return !a.rf.summaryLoading && strings.Contains(a.rf.summaryText, "第 2 次摘要第一段。")
+	})
+	if sumCalls.Load() != 2 || !tt.HasText("第 2 次摘要第一段。") {
+		t.Fatalf("expected regenerated summary (2 calls), calls=%d texts=%q", sumCalls.Load(), tt.Texts())
+	}
+}
+
+func TestReadFrogShortcutAltC(t *testing.T) {
+	t.Parallel()
+	s := &slot{
+		v: dy.Video{
+			ID:       "tt-altc-1",
+			PlayURL:  "https://example.com/altc.mp4",
+			Duration: 30 * time.Second,
+			Subtitles: []dy.SubtitleTrack{
+				{Lang: "en", Label: "English", URL: "https://example.com/altc.vtt"},
+			},
+		},
+		resume: 1 * time.Second,
+		subRawCues: []tiktok.SubtitleCue{
+			{Start: 0, End: 5 * time.Second, Text: "Shortcut toggle cue"},
+		},
+		subLoadedURL: "https://example.com/altc.vtt",
+		subTrack:     0,
+		subPicked:    true,
+	}
+	p := &page{title: "For You", list: []*slot{s}, done: true}
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	a.switchMode(modeTikTok)
+	a.pages = []*page{p}
+	a.rfTouchConfig()
+
+	tt := newTester(a)
+	tt.Frame()
+	if a.subtitlesOff || !tt.HasText("Shortcut toggle cue") {
+		t.Fatalf("expected initial subtitle visible, subtitlesOff=%v texts=%q", a.subtitlesOff, tt.Texts())
+	}
+
+	// Alt+C hides current subtitles.
+	tt.Key(ui.Alt, ui.KeyC)
+	tt.Frame()
+	if !a.subtitlesOff || tt.HasText("Shortcut toggle cue") {
+		t.Fatalf("expected Alt+C to hide subtitles, subtitlesOff=%v texts=%q", a.subtitlesOff, tt.Texts())
+	}
+
+	// Second Alt+C restores subtitles.
+	tt.Key(ui.Alt, ui.KeyC)
+	tt.Frame()
+	if a.subtitlesOff || !tt.HasText("Shortcut toggle cue") {
+		t.Fatalf("expected second Alt+C to restore subtitles, subtitlesOff=%v texts=%q", a.subtitlesOff, tt.Texts())
+	}
+
+	// When Read Frog plugin is disabled, Alt+C is inactive.
+	a.setRFPluginEnabled(false)
+	tt.Key(ui.Alt, ui.KeyC)
+	tt.Frame()
+	if a.subtitlesOff {
+		t.Fatal("expected Alt+C ignored when Read Frog plugin is disabled")
+	}
+}
+
+// Not parallel: setDownloadDir mutates process-wide custom download directory.
+func TestReadFrogExportSRTThreeModes(t *testing.T) {
+	dlDir := t.TempDir()
+	setDownloadDir(dlDir)
+	t.Cleanup(func() { setDownloadDir("") })
+
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	a.rf.cfg = readfrog.DefaultSubtitleConfig()
+	a.rf.cfg.Style.TranslationPosition = readfrog.PosAbove
+	a.rfTouchConfig()
+
+	cues := []readfrog.SRTCue{
+		{Start: 0, End: 2 * time.Second, Text: "Hello Read Frog", Translated: "你好陪读蛙"},
+		{Start: 2 * time.Second, End: 4 * time.Second, Text: "Second line", Translated: "第二行"},
+	}
+
+	origPath := a.rfExportSRTMode("Demo/Video?", "vid-srt-1", cues, readfrog.SRTModeOriginal)
+	if !strings.HasSuffix(origPath, "-original.srt") || filepath.Dir(origPath) != dlDir {
+		t.Fatalf("unexpected original SRT path: %q", origPath)
+	}
+	origBytes, err := os.ReadFile(origPath)
+	if err != nil {
+		t.Fatalf("read original SRT: %v", err)
+	}
+	if !strings.Contains(string(origBytes), "Hello Read Frog") || strings.Contains(string(origBytes), "你好陪读蛙") {
+		t.Fatalf("unexpected original SRT content: %q", string(origBytes))
+	}
+
+	trPath := a.rfExportSRTMode("Demo/Video?", "vid-srt-1", cues, readfrog.SRTModeTranslated)
+	if !strings.HasSuffix(trPath, "-translated.srt") || filepath.Dir(trPath) != dlDir {
+		t.Fatalf("unexpected translated SRT path: %q", trPath)
+	}
+	trBytes, err := os.ReadFile(trPath)
+	if err != nil {
+		t.Fatalf("read translated SRT: %v", err)
+	}
+	if !strings.Contains(string(trBytes), "你好陪读蛙") || strings.Contains(string(trBytes), "Hello Read Frog") {
+		t.Fatalf("unexpected translated SRT content: %q", string(trBytes))
+	}
+
+	biPath := a.rfExportSRTMode("Demo/Video?", "vid-srt-1", cues, readfrog.SRTModeBilingual)
+	if !strings.HasSuffix(biPath, "-bilingual.srt") || filepath.Dir(biPath) != dlDir {
+		t.Fatalf("unexpected bilingual SRT path: %q", biPath)
+	}
+	biBytes, err := os.ReadFile(biPath)
+	if err != nil {
+		t.Fatalf("read bilingual SRT: %v", err)
+	}
+	if !strings.Contains(string(biBytes), "你好陪读蛙\nHello Read Frog") {
+		t.Fatalf("expected bilingual SRT with translationAbove=true, got: %q", string(biBytes))
+	}
+}
+
+func TestReadFrogLayeredPopoverFullFlow(t *testing.T) {
+	t.Parallel()
+	s := &slot{
+		v: dy.Video{
+			ID:       "tt-popover-flow",
+			Desc:     "Layered Popover Test",
+			PlayURL:  "https://example.com/pop.mp4",
+			Duration: 60 * time.Second,
+			Subtitles: []dy.SubtitleTrack{
+				{Lang: "en", Label: "English", URL: "https://example.com/pop.vtt"},
+			},
+		},
+		resume: 1 * time.Second,
+		subRawCues: []tiktok.SubtitleCue{
+			{Start: 0, End: 5 * time.Second, Text: "Popover Cue"},
+		},
+		subTransCues: []tiktok.SubtitleCue{
+			{Start: 0, End: 5 * time.Second, Text: "弹窗测试字幕"},
+		},
+		subLoadedURL: "https://example.com/pop.vtt",
+		subTrack:     0,
+		subPicked:    true,
+	}
+	p := &page{title: "For You", list: []*slot{s}, done: true}
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	a.switchMode(modeTikTok)
+	a.pages = []*page{p}
+	a.rf.session = readfrog.SessionData{SessionToken: "tok_pop_flow"}
+	a.rfEnableDefaultsOnLogin()
+
+	tt := newTester(a)
+	tt.Frame()
+
+	// 1. Open main menu & verify no "学习".
+	if err := tt.Click("字幕：中文字幕"); err != nil {
+		t.Fatalf("open subtitle popover: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("学习") {
+		t.Fatalf("forbidden item 学习 appeared in main menu: %q", tt.Texts())
+	}
+	for _, want := range []string{"Read Frog 视频字幕", "AI 视频总结", "下载字幕", "字幕设置"} {
+		if !tt.HasText(want) {
+			t.Fatalf("main menu missing %q: %q", want, tt.Texts())
+		}
+	}
+
+	// 2. Enter 下载字幕 & return to main menu.
+	if err := tt.Click("下载字幕"); err != nil {
+		t.Fatalf("enter 下载字幕: %v", err)
+	}
+	tt.Frame()
+	for _, want := range []string{"下载原字幕", "下载翻译字幕", "下载双语字幕"} {
+		if !tt.HasText(want) {
+			t.Fatalf("download menu missing %q: %q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("返回主菜单"); err != nil {
+		t.Fatalf("back from download menu: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Read Frog 视频字幕") || !tt.HasText("字幕设置") {
+		t.Fatalf("expected back at main menu, texts=%q", tt.Texts())
+	}
+
+	// 3. Enter 字幕设置 & toggle display type / translation position / auto-enable / blur translation.
+	if err := tt.Click("字幕设置"); err != nil {
+		t.Fatalf("enter 字幕设置: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("双语字幕"); err != nil {
+		t.Fatalf("cycle display mode to translationOnly: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.DisplayMode != readfrog.DisplayTranslationOnly {
+		t.Fatalf("expected DisplayTranslationOnly, got %q", a.rfConfig().Style.DisplayMode)
+	}
+	if err := tt.Click("仅译文"); err != nil {
+		t.Fatalf("cycle display mode to originalOnly: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.DisplayMode != readfrog.DisplayOriginalOnly {
+		t.Fatalf("expected DisplayOriginalOnly, got %q", a.rfConfig().Style.DisplayMode)
+	}
+
+	if err := tt.Click("原文下方"); err != nil {
+		t.Fatalf("toggle translation position: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.TranslationPosition != readfrog.PosAbove {
+		t.Fatalf("expected PosAbove, got %q", a.rfConfig().Style.TranslationPosition)
+	}
+
+	if err := tt.Click("在 TikTok 上自动开启"); err != nil {
+		t.Fatalf("toggle TikTok auto-enable: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().PlatformMode("tiktok") != readfrog.PlatformManual {
+		t.Fatalf("expected PlatformManual after toggle, got %q", a.rfConfig().PlatformMode("tiktok"))
+	}
+
+	if err := tt.Click("模糊译文"); err != nil {
+		t.Fatalf("toggle blur translation: %v", err)
+	}
+	tt.Frame()
+	if !a.rfConfig().Style.BlurTranslation {
+		t.Fatal("expected BlurTranslation enabled")
+	}
+
+	// 4. Enter 字幕样式 & adjust bgOpacity / fontSize / color / font / fontWeight and reset.
+	if err := tt.Click("字幕样式"); err != nil {
+		t.Fatalf("enter 字幕样式: %v", err)
+	}
+	tt.Frame()
+
+	// Adjust 背景透明度 slider (SliderBase sits Gap(4)+9px below its label row).
+	bgLbl, ok := tt.Find("背景透明度")
+	if !ok {
+		t.Fatalf("missing 背景透明度 slider in style page: %q", tt.Texts())
+	}
+	tt.ClickAt(bgLbl.X+24, bgLbl.Y+bgLbl.H+12)
+	tt.Frame()
+	if a.rfConfig().Style.BgOpacity == 75 {
+		t.Fatalf("expected BgOpacity changed from 75 via slider click, still %d", a.rfConfig().Style.BgOpacity)
+	}
+	if err := tt.Click("重置通用设置"); err != nil {
+		t.Fatalf("click 重置通用设置: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.BgOpacity != 75 {
+		t.Fatalf("expected BgOpacity reset to 75, got %d", a.rfConfig().Style.BgOpacity)
+	}
+
+	// Helper to scroll within the style card scroll area until the target is inside the visible scroll viewport.
+	hdrBox, _ := tt.Find("字幕样式")
+	subBtnBox, _ := tt.Find("字幕：中文字幕")
+	scrollTop := hdrBox.Y + hdrBox.H + 4
+	scrollBottom := subBtnBox.Y - 12
+	if scrollBottom <= scrollTop {
+		scrollBottom = scrollTop + 320
+	}
+	scrollStyleTo := func(label string, extraBottom float32) ui.Rect {
+		sx, sy := hdrBox.X+60, (scrollTop+scrollBottom)/2
+		for range 30 {
+			if box, ok := tt.Find(label); ok {
+				if box.Y >= scrollTop && box.Y+box.H+extraBottom <= scrollBottom {
+					return box
+				}
+				if box.Y < scrollTop {
+					tt.Scroll(sx, sy, 0, -40)
+					tt.Frame()
+					continue
+				}
+			}
+			tt.Scroll(sx, sy, 0, 40)
+			tt.Frame()
+		}
+		curBox, curOk := tt.Find(label)
+		t.Fatalf("could not scroll style widget %q into [%v, %v] (cur=%v/%+v), texts=%q", label, scrollTop, scrollBottom, curOk, curBox, tt.Texts())
+		return ui.Rect{}
+	}
+
+	// Adjust 主字幕 font size, color, font family, weight, then reset.
+	sizeLbl := scrollStyleTo("字体大小", 22)
+	tt.ClickAt(sizeLbl.X+200, sizeLbl.Y+sizeLbl.H+12)
+	tt.Frame()
+	if a.rfConfig().Style.Main.FontScale == 100 {
+		t.Fatalf("expected Main.FontScale changed via slider, still %d", a.rfConfig().Style.Main.FontScale)
+	}
+
+	_ = scrollStyleTo("原文颜色：暖黄", 4)
+	if err := tt.Click("原文颜色：暖黄"); err != nil {
+		t.Fatalf("click 原文颜色：暖黄: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.Main.Color != "#FDE047" {
+		t.Fatalf("expected Main.Color #FDE047, got %q", a.rfConfig().Style.Main.Color)
+	}
+
+	_ = scrollStyleTo("系统默认", 0)
+	if err := tt.Click("系统默认"); err != nil {
+		t.Fatalf("cycle Main.FontFamily: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.Main.FontFamily == "system" {
+		t.Fatalf("expected Main.FontFamily cycled from system, still %q", a.rfConfig().Style.Main.FontFamily)
+	}
+
+	weightLbl := scrollStyleTo("字体粗细", 22)
+	tt.ClickAt(weightLbl.X+200, weightLbl.Y+weightLbl.H+12)
+	tt.Frame()
+	if a.rfConfig().Style.Main.FontWeight == 400 {
+		t.Fatalf("expected Main.FontWeight changed from 400, still %d", a.rfConfig().Style.Main.FontWeight)
+	}
+
+	// Scroll back up to reset Main subtitle style, then check Translation card reset too.
+	_ = scrollStyleTo("重置主字幕样式", 4)
+	if err := tt.Click("重置主字幕样式"); err != nil {
+		t.Fatalf("click 重置主字幕样式: %v", err)
+	}
+	tt.Frame()
+	defMain := readfrog.DefaultSubtitleConfig().Style.Main
+	if a.rfConfig().Style.Main != defMain {
+		t.Fatalf("expected Main style reset to default %+v, got %+v", defMain, a.rfConfig().Style.Main)
+	}
+
+	// Scroll down to 翻译字幕 color + reset.
+	_ = scrollStyleTo("译文颜色：天蓝", 4)
+	if err := tt.Click("译文颜色：天蓝"); err != nil {
+		t.Fatalf("click 译文颜色：天蓝: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.Translation.Color != "#7DD3FC" {
+		t.Fatalf("expected Translation.Color #7DD3FC, got %q", a.rfConfig().Style.Translation.Color)
+	}
+	_ = scrollStyleTo("重置翻译字幕样式", 4)
+	if err := tt.Click("重置翻译字幕样式"); err != nil {
+		t.Fatalf("click 重置翻译字幕样式: %v", err)
+	}
+	tt.Frame()
+	if a.rfConfig().Style.Translation.Color != "#FFFFFF" {
+		t.Fatalf("expected Translation.Color reset to #FFFFFF, got %q", a.rfConfig().Style.Translation.Color)
+	}
+
+	// Return from 字幕样式 back to 字幕设置.
+	if err := tt.Click("返回字幕设置"); err != nil {
+		t.Fatalf("click 返回字幕设置: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("字幕显示类型") || !tt.HasText("更多设置…") {
+		t.Fatalf("expected back on 字幕设置 page, texts=%q", tt.Texts())
+	}
+}
+
+func TestReadFrogHTTPClientReuseAndFastRegularSubtitles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "settings.json")
+
+	// 1. rfHTTPClient reuses shared *http.Client + Transport pool and rebuilds only when proxy changes.
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 32), settingsFile: sf})
+	hc1 := a.rfHTTPClient()
+	hc2 := a.rfHTTPClient()
+	if hc1 == nil || hc1 != hc2 {
+		t.Fatalf("expected shared *http.Client reused for identical proxy, got %p vs %p", hc1, hc2)
+	}
+	if tr, ok := hc1.Transport.(*http.Transport); ok {
+		if tr.MaxIdleConns != 64 || tr.MaxIdleConnsPerHost != 16 || tr.MaxConnsPerHost != 16 || !tr.ForceAttemptHTTP2 {
+			t.Fatalf("unexpected transport pool config: %+v", tr)
+		}
+	}
+	a.proxyURL = "http://127.0.0.1:7890"
+	hc3 := a.rfHTTPClient()
+	hc4 := a.rfHTTPClient()
+	if hc3 == hc1 || hc3 != hc4 {
+		t.Fatalf("expected *http.Client rebuilt on proxy change and then reused, hc1=%p hc3=%p hc4=%p", hc1, hc3, hc4)
+	}
+	a.proxyURL = ""
+
+	// 2. Regular sentence-level subtitles skip AI segmentation RPC and persist seg/ctxsum/tr caches independently.
+	var segCalls, summaryCalls, transCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env struct {
+			JSON struct {
+				Instructions []string `json:"instructions"`
+				Prompt       string   `json:"prompt"`
+			} `json:"json"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeDelta := func(txt string) {
+			payload, _ := json.Marshal(map[string]any{"json": map[string]any{"type": "text-delta", "text": txt}})
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+			fmt.Fprint(w, "event: message\ndata: {\"json\":{\"type\":\"finish\"}}\n\n")
+		}
+		switch r.URL.Path {
+		case readfrog.ORPCPrefix + "/hostedAi/videoSubtitles/streamSegmentation":
+			segCalls.Add(1)
+			writeDelta("WEBVTT\n\n0 --> 2000\nUnexpected.\n")
+		case readfrog.ORPCPrefix + "/hostedAi/videoSubtitles/streamText":
+			joined := strings.Join(env.JSON.Instructions, "\n")
+			if strings.Contains(joined, "Summarize the following article") {
+				summaryCalls.Add(1)
+				writeDelta("Regular sentence demo summary.")
+				return
+			}
+			transCalls.Add(1)
+			var out []string
+			for _, ln := range strings.Split(env.JSON.Prompt, "\n") {
+				if strings.HasPrefix(ln, "[") && strings.HasSuffix(ln, "]") {
+					out = append(out, ln, "译文"+ln)
+				}
+			}
+			if len(out) == 0 {
+				writeDelta("单行译文")
+			} else {
+				writeDelta(strings.Join(out, "\n"))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	regularCues := []tiktok.SubtitleCue{
+		{Start: 0, End: 2 * time.Second, Text: "This is sentence one."},
+		{Start: 2 * time.Second, End: 4 * time.Second, Text: "This is sentence two."},
+		{Start: 4 * time.Second, End: 6 * time.Second, Text: "This is sentence three."},
+		{Start: 6 * time.Second, End: 8 * time.Second, Text: "This is sentence four."},
+		{Start: 8 * time.Second, End: 10 * time.Second, Text: "This is sentence five."},
+		{Start: 10 * time.Second, End: 12 * time.Second, Text: "This is sentence six."},
+	}
+
+	s1 := &slot{
+		v: dy.Video{
+			ID:       "tt-fast-reg-1",
+			Desc:     "Fast Regular Subtitles",
+			PlayURL:  "https://example.com/reg.mp4",
+			Duration: 30 * time.Second,
+			Subtitles: []dy.SubtitleTrack{
+				{Lang: "en", Label: "English", URL: "https://example.com/reg.vtt"},
+			},
+		},
+		subRawCues:   regularCues,
+		subLoadedURL: "https://example.com/reg.vtt",
+		subTrack:     0,
+		subPicked:    true,
+	}
+	p1 := &page{title: "For You", list: []*slot{s1}, done: true}
+	a1 := withRoots(&app{pages: []*page{p1}, posted: make(chan func(), 32), settingsFile: sf})
+	a1.switchMode(modeTikTok)
+	a1.pages = []*page{p1}
+	a1.rf.session = readfrog.SessionData{SessionToken: "tok_fast_reg"}
+	a1.rf.cfg = readfrog.DefaultSubtitleConfig()
+	a1.rf.cfg.AISegmentation = true
+	a1.rf.cfg.ContextAware = true
+	a1.rf.cfg.Platforms.TikTok = readfrog.PlatformAuto
+	a1.rfTouchConfig()
+
+	setRFTestClient(t, a1, readfrog.NewClient(srv.URL, "tok_fast_reg", srv.Client()))
+	tt1 := newTester(a1)
+	a1.rfTranslateTTCues(s1, s1.subLoadedURL, s1.subRawCues, "en", true)
+	rfDrainPostedUntil(t, a1, tt1, 5*time.Second, func() bool {
+		return !s1.subTranslating && len(s1.subTransCues) == 6 && strings.HasPrefix(s1.subTransCues[5].Text, "译文[")
+	})
+	if segCalls.Load() != 0 {
+		t.Fatalf("expected regular cues to skip AI segmentation RPC (0 calls), got %d", segCalls.Load())
+	}
+	if summaryCalls.Load() != 1 || transCalls.Load() < 1 {
+		t.Fatalf("expected 1 summary + >=1 translate calls, got sum=%d tr=%d", summaryCalls.Load(), transCalls.Load())
+	}
+
+	// Verify seg-* and ctxsum-* and tr-* cache files exist on disk.
+	cacheEntries, err := os.ReadDir(filepath.Join(dir, "readfrog-cache"))
+	if err != nil {
+		t.Fatalf("ReadDir readfrog-cache: %v", err)
+	}
+	var hasSeg, hasCtxSum, hasTr bool
+	for _, e := range cacheEntries {
+		switch {
+		case strings.HasPrefix(e.Name(), "seg-"):
+			hasSeg = true
+		case strings.HasPrefix(e.Name(), "ctxsum-"):
+			hasCtxSum = true
+		case strings.HasPrefix(e.Name(), "tr-"):
+			hasTr = true
+			// Delete only tr-* so next run must re-translate while hitting seg-* and ctxsum-*.
+			_ = os.Remove(filepath.Join(dir, "readfrog-cache", e.Name()))
+		}
+	}
+	if !hasSeg || !hasCtxSum || !hasTr {
+		t.Fatalf("expected seg/ctxsum/tr cache files, got seg=%v ctxsum=%v tr=%v", hasSeg, hasCtxSum, hasTr)
+	}
+
+	// Second run on a fresh app with tr-* removed should still skip segmentation AND reuse ctxsum-* (0 summary calls).
+	s2 := &slot{
+		v:            s1.v,
+		subRawCues:   regularCues,
+		subLoadedURL: s1.subLoadedURL,
+		subTrack:     0,
+		subPicked:    true,
+	}
+	p2 := &page{title: "For You", list: []*slot{s2}, done: true}
+	a2 := withRoots(&app{pages: []*page{p2}, posted: make(chan func(), 32), settingsFile: sf})
+	a2.switchMode(modeTikTok)
+	a2.pages = []*page{p2}
+	a2.rf.session = readfrog.SessionData{SessionToken: "tok_fast_reg"}
+	a2.rf.cfg = a1.rf.cfg
+	a2.rfTouchConfig()
+	setRFTestClient(t, a2, readfrog.NewClient(srv.URL, "tok_fast_reg", srv.Client()))
+	tt2 := newTester(a2)
+	a2.rfTranslateTTCues(s2, s2.subLoadedURL, s2.subRawCues, "en", true)
+	rfDrainPostedUntil(t, a2, tt2, 5*time.Second, func() bool {
+		return !s2.subTranslating && len(s2.subTransCues) == 6 && strings.HasPrefix(s2.subTransCues[5].Text, "译文[")
+	})
+	if segCalls.Load() != 0 {
+		t.Fatalf("expected 0 segmentation calls on seg-* cache hit, got %d", segCalls.Load())
+	}
+	if summaryCalls.Load() != 1 {
+		t.Fatalf("expected ctxsum-* disk cache hit (still 1 summary call total), got %d", summaryCalls.Load())
 	}
 }

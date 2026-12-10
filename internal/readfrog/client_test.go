@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestExtractSessionToken(t *testing.T) {
@@ -61,7 +63,7 @@ func TestSubtitleConfigAndHelpers(t *testing.T) {
 
 	// Zero struct should receive full defaults.
 	zeroNorm := (SubtitleConfig{}).Normalized()
-	if zeroNorm != def {
+	if !zeroNorm.Equal(def) {
 		t.Fatalf("zero Normalized() = %+v, want %+v", zeroNorm, def)
 	}
 
@@ -293,8 +295,14 @@ func TestParseNumberedBatchRetryAndSingleFallback(t *testing.T) {
 			// Return malformed count every time to force retries -> single-line fallback.
 			fmt.Fprint(w, "data: {\"json\":{\"type\":\"text-delta\",\"text\":\"[1]\\nmerged\"}}\n\n")
 		} else {
-			n := singleAttempts.Add(1)
-			fmt.Fprintf(w, "data: {\"json\":{\"type\":\"text-delta\",\"text\":\"line-%d\"}}\n\n", n)
+			singleAttempts.Add(1)
+			reply := "line-other"
+			if strings.Contains(body.JSON.Prompt, "One") {
+				reply = "译文-One"
+			} else if strings.Contains(body.JSON.Prompt, "Two") {
+				reply = "译文-Two"
+			}
+			fmt.Fprintf(w, "data: {\"json\":{\"type\":\"text-delta\",\"text\":%q}}\n\n", reply)
 		}
 	}))
 	defer srv.Close()
@@ -315,7 +323,7 @@ func TestParseNumberedBatchRetryAndSingleFallback(t *testing.T) {
 	if batchAttempts.Load() != maxBatchAttempts || singleAttempts.Load() != 2 {
 		t.Fatalf("expected %d batch attempts + 2 single fallbacks, got %d / %d", maxBatchAttempts, batchAttempts.Load(), singleAttempts.Load())
 	}
-	if !slices.Equal(got, []string{"line-1", "line-2"}) {
+	if !slices.Equal(got, []string{"译文-One", "译文-Two"}) {
 		t.Fatalf("unexpected fallback output: %#v", got)
 	}
 }
@@ -686,5 +694,569 @@ func TestCreditPoolsAndTranscriptUsagePools(t *testing.T) {
 	lp := legacy.EffectivePools()
 	if len(lp) != 1 || lp[0].ID != "subscription" || lp[0].RemainingMinutes != 88 {
 		t.Fatalf("unexpected legacy EffectivePools: %+v", lp)
+	}
+}
+
+func TestGlossaryNoiseFilterAndSRT(t *testing.T) {
+	// 1. Glossary word boundary & KEEP ORIGINAL & empty match.
+	terms := []GlossaryTerm{
+		{Source: "AI", Target: "人工智能"},
+		{Source: "Read Frog", KeepOriginal: true},
+		{Source: "量子纠缠", Target: "Quantum Entanglement"},
+	}
+	if got := MatchGlossaryTerms("WAIT a second, no match here.", terms); len(got) != 0 {
+		t.Fatalf("expected no match for AI inside WAIT, got %+v", got)
+	}
+	if block := RenderGlossaryPromptBlock(nil); block != "" {
+		t.Fatalf("expected empty block when no terms matched, got %q", block)
+	}
+	matched := MatchGlossaryTerms("Use Read Frog and AI for 量子纠缠.", terms)
+	if len(matched) != 3 {
+		t.Fatalf("expected 3 matched terms, got %+v", matched)
+	}
+	block := RenderGlossaryPromptBlock(matched)
+	if !strings.Contains(block, "AI => 人工智能") ||
+		!strings.Contains(block, "Read Frog => "+GlossaryKeepMarker) ||
+		strings.Contains(block, "### Input:") {
+		t.Fatalf("unexpected glossary block: %q", block)
+	}
+
+	// 2. Subtitle noise filter.
+	rawCues := []RawCue{
+		{StartMs: 0, EndMs: 1000, Text: "[Music]"},
+		{StartMs: 1000, EndMs: 2000, Text: "♪ 🎵 ♪"},
+		{StartMs: 2000, EndMs: 3500, Text: "[Speaker 1] Hello (Laughs) world"},
+		{StartMs: 3500, EndMs: 5000, Text: "♪ Sing along ♪"},
+	}
+	cleaned := FilterNoiseCues(rawCues)
+	if len(cleaned) != 2 || cleaned[0].Text != "Hello world" || cleaned[1].Text != "♪ Sing along ♪" {
+		t.Fatalf("unexpected noise filtered cues: %+v", cleaned)
+	}
+
+	// 3. SRT builder & filename sanitization.
+	srtCues := []SRTCue{
+		{Start: 500 * time.Millisecond, End: 2500 * time.Millisecond, Text: "Hello", Translated: "你好"},
+		{Start: 3 * time.Second, End: 5 * time.Second, Text: "World", Translated: "世界"},
+	}
+	biSRT := BuildSRT(srtCues, true, true)
+	if !strings.Contains(biSRT, "00:00:00,500 --> 00:00:02,500\n你好\nHello") {
+		t.Fatalf("unexpected bilingual SRT: %q", biSRT)
+	}
+	trSRT := BuildSRT(srtCues, false, false)
+	if strings.Contains(trSRT, "Hello") || !strings.Contains(trSRT, "你好") {
+		t.Fatalf("unexpected translation-only SRT: %q", trSRT)
+	}
+	if fn := SanitizeSRTFilename("Test: Video/Name?", "vid1", "zh-CN"); strings.ContainsAny(fn, ":/?") || !strings.HasSuffix(fn, ".srt") {
+		t.Fatalf("unsafe filename: %q", fn)
+	}
+}
+
+func TestBuildSRTWithMode(t *testing.T) {
+	cues := []SRTCue{
+		{Start: 500 * time.Millisecond, End: 2500 * time.Millisecond, Text: "Hello", Translated: "你好"},
+		{Start: 3 * time.Second, End: 5 * time.Second, Text: "Untranslated line", Translated: ""},
+		{Start: 5 * time.Second, End: 6 * time.Second, Text: "SameText", Translated: "SameText"},
+		{Start: 6 * time.Second, End: 7 * time.Second, Text: "   ", Translated: "  "},
+	}
+
+	// 1. Original-only mode: ignores translations completely.
+	orig := BuildSRTWithMode(cues, SRTModeOriginal, false)
+	wantOrig := "1\n00:00:00,500 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nUntranslated line\n\n3\n00:00:05,000 --> 00:00:06,000\nSameText\n"
+	if orig != wantOrig {
+		t.Fatalf("SRTModeOriginal mismatch:\ngot:\n%q\nwant:\n%q", orig, wantOrig)
+	}
+
+	// 2. Translated-only mode: prefers translation, falls back to original when empty.
+	tr := BuildSRTWithMode(cues, SRTModeTranslated, false)
+	wantTr := "1\n00:00:00,500 --> 00:00:02,500\n你好\n\n2\n00:00:03,000 --> 00:00:05,000\nUntranslated line\n\n3\n00:00:05,000 --> 00:00:06,000\nSameText\n"
+	if tr != wantTr {
+		t.Fatalf("SRTModeTranslated mismatch:\ngot:\n%q\nwant:\n%q", tr, wantTr)
+	}
+
+	// 3. Bilingual mode with translationAbove=false (original above translation), deduplicates identical/empty.
+	biBelow := BuildSRTWithMode(cues, SRTModeBilingual, false)
+	wantBiBelow := "1\n00:00:00,500 --> 00:00:02,500\nHello\n你好\n\n2\n00:00:03,000 --> 00:00:05,000\nUntranslated line\n\n3\n00:00:05,000 --> 00:00:06,000\nSameText\n"
+	if biBelow != wantBiBelow {
+		t.Fatalf("SRTModeBilingual (below) mismatch:\ngot:\n%q\nwant:\n%q", biBelow, wantBiBelow)
+	}
+
+	// 4. Bilingual mode with translationAbove=true (translation above original).
+	biAbove := BuildSRTWithMode(cues, SRTModeBilingual, true)
+	wantBiAbove := "1\n00:00:00,500 --> 00:00:02,500\n你好\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nUntranslated line\n\n3\n00:00:05,000 --> 00:00:06,000\nSameText\n"
+	if biAbove != wantBiAbove {
+		t.Fatalf("SRTModeBilingual (above) mismatch:\ngot:\n%q\nwant:\n%q", biAbove, wantBiAbove)
+	}
+}
+
+func TestCustomProviderTransportsStoreAndPrompts(t *testing.T) {
+	var openAIAuth, anthropicKey, googleKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/chat/completions":
+			openAIAuth = r.Header.Get("Authorization")
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			msgs := body["messages"].([]any)
+			sys := msgs[0].(map[string]any)["content"].(string)
+			user := msgs[1].(map[string]any)["content"].(string)
+			if strings.Contains(user, "OK") && !strings.Contains(user, "[1]") {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}]}`))
+				return
+			}
+			if !strings.Contains(sys, "Translation as Rewriting") || !strings.Contains(user, "Read Frog => KEEP ORIGINAL") {
+				http.Error(w, "missing precision-rewrite or glossary", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"<think>check</think>[1]\n用 Read Frog 真棒。\n[2]\n第二句。"}}]}`))
+		case r.URL.Path == "/v1/messages":
+			anthropicKey = r.Header.Get("x-api-key")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Anthropic 摘要文本"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models/") && strings.HasSuffix(r.URL.Path, ":generateContent"):
+			googleKey = r.Header.Get("x-goog-api-key")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"# Leading Heading\n\nFirst paragraph.\n\nSecond paragraph."}]}}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	saved := []CustomProvider{
+		{ID: "p-oai", Name: "MyOpenAI", Protocol: ProtocolOpenAICompat, BaseURL: srv.URL + "/v1", APIKey: "sk-oai", Model: "gpt-4o-mini", Reasoning: "medium"},
+		{ID: "p-ant", Name: "MyClaude", Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "sk-ant", Model: "claude-sonnet-4-5", Reasoning: "low"},
+		{ID: "p-gem", Name: "MyGemini", Protocol: ProtocolGoogle, BaseURL: srv.URL, APIKey: "sk-gem", Model: "gemini-2.5-flash", Reasoning: "low"},
+	}
+	if err := SaveProviders(dir, saved); err != nil {
+		t.Fatalf("SaveProviders: %v", err)
+	}
+	loaded, err := LoadProviders(dir)
+	if err != nil || len(loaded) != 3 || loaded[0].APIKey != "sk-oai" {
+		t.Fatalf("LoadProviders = %+v, %v", loaded, err)
+	}
+
+	// OpenAI-compatible + precision-rewrite + glossary
+	oaiClient := NewCustomClient(loaded[0], srv.Client())
+	if ping, err := oaiClient.TestCustomProvider(context.Background(), loaded[0]); err != nil || !strings.Contains(ping, "OK") {
+		t.Fatalf("TestCustomProvider failed: %q, %v", ping, err)
+	}
+	cfg := DefaultSubtitleConfig()
+	cfg.PromptPreset = PromptPrecisionRewrite
+	cfg.GlossaryEnabled = true
+	cfg.Glossary = []GlossaryTerm{{Source: "Read Frog", KeepOriginal: true}}
+	tr, err := oaiClient.TranslateVideoSubtitles(context.Background(), "zh-CN", StreamOptions{Model: loaded[0].Model, Reasoning: "medium"}, VideoContext{Title: "Demo"}, []string{"Use Read Frog now.", "Second line."}, cfg, nil)
+	if err != nil || openAIAuth != "Bearer sk-oai" || len(tr) != 2 || tr[0] != "用 Read Frog 真棒。" || tr[1] != "第二句。" {
+		t.Fatalf("OpenAI custom translation failed: auth=%q tr=%v err=%v", openAIAuth, tr, err)
+	}
+
+	// Anthropic transport
+	antClient := NewCustomClient(loaded[1], srv.Client())
+	sum, err := antClient.GenerateVideoSummary(context.Background(), StreamOptions{Model: loaded[1].Model, Reasoning: "low"}, VideoContext{Title: "T"}, []RawCue{{Text: "Hello"}})
+	if err != nil || anthropicKey != "sk-ant" || sum != "Anthropic 摘要文本" {
+		t.Fatalf("Anthropic custom call failed: key=%q sum=%q err=%v", anthropicKey, sum, err)
+	}
+
+	// Google Gemini transport + GenerateFullVideoSummary + StripLeadingHeading
+	gemClient := NewCustomClient(loaded[2], srv.Client())
+	fullSum, err := gemClient.GenerateFullVideoSummary(context.Background(), StreamOptions{Model: loaded[2].Model, Reasoning: "low"}, "zh-CN", []RawCue{{Text: "Topic 1"}, {Text: "Topic 2"}})
+	if err != nil || googleKey != "sk-gem" || strings.HasPrefix(fullSum, "#") || !strings.Contains(fullSum, "First paragraph.") {
+		t.Fatalf("Gemini full summary failed: key=%q fullSum=%q err=%v", googleKey, fullSum, err)
+	}
+}
+
+func TestLookAheadSchedulerAndDiskCache(t *testing.T) {
+	if got := EffectiveLookAheadMs(60_000, 2.0); got != 120_000 {
+		t.Fatalf("EffectiveLookAheadMs(60s, 2x) = %d", got)
+	}
+	if got := EffectiveLookAheadMs(60_000, 10.0); got != 240_000 {
+		t.Fatalf("EffectiveLookAheadMs clamped = %d", got)
+	}
+
+	var mu sync.Mutex
+	var requestedPrompts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs := body["messages"].([]any)
+		user := msgs[1].(map[string]any)["content"].(string)
+		mu.Lock()
+		requestedPrompts = append(requestedPrompts, user)
+		mu.Unlock()
+		var reply string
+		switch {
+		case strings.Contains(user, "Line 0"):
+			reply = "第0行"
+		case strings.Contains(user, "Line 1"):
+			reply = "第1行"
+		case strings.Contains(user, "Line 5"):
+			reply = "第5行"
+		default:
+			reply = "未预期"
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": reply}}}})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	cl := NewCustomClient(CustomProvider{ID: "s", Name: "S", Protocol: ProtocolOpenAICompat, BaseURL: srv.URL, Model: "m"}, srv.Client())
+	cues := []RawCue{
+		{StartMs: 0, EndMs: 2000, Text: "Line 0"},
+		{StartMs: 2000, EndMs: 4000, Text: "Line 1"},
+		{StartMs: 200_000, EndMs: 202_000, Text: "Far line 2"},
+		{StartMs: 210_000, EndMs: 212_000, Text: "Far line 3"},
+		{StartMs: 220_000, EndMs: 222_000, Text: "Far line 4"},
+		{StartMs: 500_000, EndMs: 502_000, Text: "Line 5"},
+	}
+	cfg := DefaultSubtitleConfig()
+	cfg.BatchMaxItems = 1
+	cfg.LookAheadSec = 30
+	cfg.Concurrency = 2
+	cfg.RequestRate = 20
+
+	var batchCount atomic.Int32
+	sched := NewSubtitleScheduler(cl, StreamOptions{Model: "m"}, "zh-CN", VideoContext{Title: "Sched"}, cues, nil, cfg, func(_ []int, _ []string) {
+		batchCount.Add(1)
+	}, func(err error) {
+		t.Errorf("scheduler error: %v", err)
+	})
+	sched.Start(context.Background())
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if batchCount.Load() >= 2 && sched.PendingInWindow() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snap := sched.TranslationsSnapshot()
+	if snap[0] != "第0行" || snap[1] != "第1行" || snap[2] != "" {
+		t.Fatalf("expected only near cues 0..1 translated inside 30s look-ahead window, got %+v", snap)
+	}
+
+	// Seek to 495s -> Line 5 should now translate while middle cues 2..4 remain untouched.
+	sched.UpdatePlayhead(495_000, 1.0)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sched.TranslationsSnapshot()[5] == "第5行" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snap = sched.TranslationsSnapshot()
+	if snap[5] != "第5行" || snap[2] != "" || snap[3] != "" {
+		t.Fatalf("expected seek to 495s to translate Line 5 without translating skipped cues, got %+v", snap)
+	}
+	sched.Close()
+
+	// Disk cache persistence & stats & clear.
+	dir := t.TempDir()
+	key := TranslationCacheKey("youtube", "v1", "en", "zh-CN", "", "m", "", cfg, cues)
+	if err := SaveCachedTranslation(dir, key, cues, snap); err != nil {
+		t.Fatalf("SaveCachedTranslation: %v", err)
+	}
+	loadedTr, ok := LoadCachedTranslation(dir, key)
+	if !ok || len(loadedTr.Translations) != len(cues) || loadedTr.Translations[5] != "第5行" {
+		t.Fatalf("LoadCachedTranslation = %+v, %v", loadedTr, ok)
+	}
+	cnt, bytes := CacheStats(dir)
+	if cnt != 1 || bytes <= 0 {
+		t.Fatalf("CacheStats = %d, %d", cnt, bytes)
+	}
+	if err := ClearCache(dir); err != nil {
+		t.Fatalf("ClearCache: %v", err)
+	}
+	if cnt2, _ := CacheStats(dir); cnt2 != 0 {
+		t.Fatalf("expected empty cache after clear, got %d", cnt2)
+	}
+}
+
+func TestSegmentCuesParallelChunksAndNeedsAISegmentation(t *testing.T) {
+	// 1. NeedsAISegmentation heuristics.
+	if NeedsAISegmentation(nil, "en") {
+		t.Fatal("empty cues should not need AI segmentation")
+	}
+	regular := []RawCue{
+		{StartMs: 0, EndMs: 2500, Text: "This is the first complete sentence."},
+		{StartMs: 2600, EndMs: 5000, Text: "Here is another well-formed sentence."},
+		{StartMs: 5100, EndMs: 7500, Text: "Subtitles already have proper punctuation."},
+		{StartMs: 7600, EndMs: 10000, Text: "Each cue lasts more than one second."},
+		{StartMs: 10100, EndMs: 12500, Text: "Nothing here is fragmented at all!"},
+		{StartMs: 12600, EndMs: 15000, Text: "Should AI segmentation run? No."},
+	}
+	if NeedsAISegmentation(regular, "en") {
+		t.Fatal("regular sentence-level English cues should skip AI segmentation")
+	}
+	fragmented := []RawCue{
+		{StartMs: 0, EndMs: 400, Text: "Hello"},
+		{StartMs: 400, EndMs: 800, Text: "world"},
+		{StartMs: 800, EndMs: 1200, Text: "this"},
+		{StartMs: 1200, EndMs: 1600, Text: "is"},
+		{StartMs: 1600, EndMs: 2000, Text: "a"},
+		{StartMs: 2000, EndMs: 2400, Text: "test"},
+	}
+	if !NeedsAISegmentation(fragmented, "en") {
+		t.Fatal("word-level fragmented cues should require AI segmentation")
+	}
+	overlongZH := []RawCue{
+		{StartMs: 0, EndMs: 4000, Text: "这是一句没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+		{StartMs: 4100, EndMs: 8000, Text: "第二句同样没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+		{StartMs: 8100, EndMs: 12000, Text: "第三句同样没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+		{StartMs: 12100, EndMs: 16000, Text: "第四句同样没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+		{StartMs: 16100, EndMs: 20000, Text: "第五句同样没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+		{StartMs: 20100, EndMs: 24000, Text: "第六句同样没有任何标点并且故意写得非常非常长远远超过三十个汉字上限的字幕内容"},
+	}
+	if !NeedsAISegmentation(overlongZH, "zh") {
+		t.Fatal("overlong CJK cues without punctuation should require AI segmentation")
+	}
+
+	// 2. splitCuesForSegmentation prefers silence gap (>1000ms) inside 70%-100% window.
+	splitIn := []RawCue{
+		{StartMs: 0, EndMs: 1000, Text: "one two three four"},
+		{StartMs: 1100, EndMs: 2000, Text: "five six seven."},
+		{StartMs: 3600, EndMs: 4500, Text: "after silence pause."},
+		{StartMs: 4600, EndMs: 5500, Text: "tail fragment one"},
+	}
+	chunks := splitCuesForSegmentation(splitIn, 120)
+	if len(chunks) < 2 || len(chunks[0]) != 2 || chunks[0][1].Text != "five six seven." {
+		t.Fatalf("expected silence-boundary split after cue 1, got %+v", chunks)
+	}
+
+	// 3. Parallel multi-chunk SegmentCues with single-chunk error fallback.
+	var segCalls, inFlight, maxInFlight atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		var body struct {
+			JSON struct {
+				Prompt string `json:"prompt"`
+			} `json:"json"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawJSON := strings.TrimPrefix(body.JSON.Prompt, "Re-segment these subtitles:\n\n")
+		var chunk []RawCue
+		_ = json.Unmarshal([]byte(rawJSON), &chunk)
+		callNo := segCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+
+		// Fail chunk containing fragment #0000 to verify per-chunk fallback while other chunks succeed.
+		if len(chunk) > 0 && strings.Contains(chunk[0].Text, "frag0000") {
+			http.Error(w, "chunk 0 failed", http.StatusBadGateway)
+			return
+		}
+		vtt := fmt.Sprintf("WEBVTT\n\n%d --> %d\nAI chunk %d (%d items).\n", chunk[0].StartMs, chunk[len(chunk)-1].EndMs, callNo, len(chunk))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"json\":{\"type\":\"text-delta\",\"text\":%q}}\n\n", vtt)
+	}))
+	defer srv.Close()
+
+	// Build ~220 cues (> 12KB JSON) so splitCuesForSegmentation produces >= 2 chunks.
+	var many []RawCue
+	for i := 0; i < 220; i++ {
+		many = append(many, RawCue{
+			StartMs: int64(i * 1500),
+			EndMs:   int64(i*1500 + 1200),
+			Text:    fmt.Sprintf("frag%04d word piece padding text", i),
+		})
+	}
+	var statusCount atomic.Int32
+	cl := NewClient(srv.URL, "tok", srv.Client())
+	out, err := cl.SegmentCues(context.Background(), StreamOptions{Model: "gpt-6-luna"}, "en", many, func(string) {
+		statusCount.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("SegmentCues parallel: %v", err)
+	}
+	if segCalls.Load() < 2 || maxInFlight.Load() < 2 {
+		t.Fatalf("expected parallel chunk calls (>=2 in-flight), calls=%d maxInFlight=%d", segCalls.Load(), maxInFlight.Load())
+	}
+	if statusCount.Load() != 1 {
+		t.Fatalf("expected single status callback in SegmentCues, got %d", statusCount.Load())
+	}
+	// Chunk 0 fell back to OptimizeSubtitles (contains frag0000), while later chunks returned AI VTT cues.
+	if len(out) < 2 || !strings.Contains(out[0].Text, "frag0000") || !strings.Contains(out[len(out)-1].Text, "AI chunk") {
+		t.Fatalf("expected chunk 0 fallback + AI chunk output, got first=%+v last=%+v", out[0], out[len(out)-1])
+	}
+}
+
+func TestSchedulerNonBlockingSummaryAndAdaptiveBatching(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		batchSizes     []int
+		summariesSeen  []string
+		batchCallTimes []time.Time
+		sumFinishTime  time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs := body["messages"].([]any)
+		sys := msgs[0].(map[string]any)["content"].(string)
+		user := msgs[1].(map[string]any)["content"].(string)
+
+		if strings.Contains(sys, "Summarize the following article") {
+			time.Sleep(160 * time.Millisecond)
+			mu.Lock()
+			sumFinishTime = time.Now()
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "Hot-injected context summary."}}}})
+			_, _ = w.Write(b)
+			return
+		}
+
+		// Count numbered lines in user prompt.
+		lines := strings.Split(user, "\n")
+		count := 0
+		var replyLines []string
+		for _, ln := range lines {
+			if strings.HasPrefix(ln, "[") && strings.HasSuffix(ln, "]") {
+				count++
+				replyLines = append(replyLines, ln, fmt.Sprintf("译-%d", count))
+			}
+		}
+		reply := strings.Join(replyLines, "\n")
+		if count == 0 {
+			count = 1
+			reply = "译-单行"
+		}
+		mu.Lock()
+		batchSizes = append(batchSizes, count)
+		summariesSeen = append(summariesSeen, sys+user)
+		batchCallTimes = append(batchCallTimes, time.Now())
+		mu.Unlock()
+
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": reply}}}})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	// 20 cues: cues[0..15] within first 60s window, cues[16..19] far away at 400s (so seek happens after summary arrives).
+	cues := make([]RawCue, 20)
+	for i := 0; i < 16; i++ {
+		cues[i] = RawCue{StartMs: int64(i * 1500), EndMs: int64(i*1500 + 1200), Text: fmt.Sprintf("Cue %d", i)}
+	}
+	for i := 16; i < 20; i++ {
+		cues[i] = RawCue{StartMs: int64(400_000 + (i-16)*1500), EndMs: int64(400_000 + (i-16)*1500 + 1200), Text: fmt.Sprintf("Far cue %d", i)}
+	}
+
+	cfg := DefaultSubtitleConfig() // BatchMaxItems=4, BatchMaxChars=1000 -> adaptive 4 then 12
+	cfg.ContextAware = true
+	cfg.LookAheadSec = 60
+
+	cl := NewCustomClient(CustomProvider{ID: "adap", Protocol: ProtocolOpenAICompat, BaseURL: srv.URL, Model: "m"}, srv.Client())
+	var summaryGot atomic.Value
+	sched := NewSubtitleScheduler(cl, StreamOptions{Model: "m"}, "zh-CN", VideoContext{Title: "Adaptive"}, cues, nil, cfg, nil, func(err error) {
+		t.Errorf("unexpected scheduler error: %v", err)
+	})
+	sched.SummaryWarmup = 35 * time.Millisecond
+	sched.OnSummaryReady = func(sum string) {
+		summaryGot.Store(sum)
+	}
+	sched.Start(context.Background())
+
+	// Wait until near cues[0..15] finish (before waiting for slow summary!).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := sched.TranslationsSnapshot()
+		if snap[0] != "" && snap[15] != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Verify summary finished AFTER first batch already started (non-blocking warmup).
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, _ := summaryGot.Load().(string); v != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if v, _ := summaryGot.Load().(string); v != "Hot-injected context summary." {
+		t.Fatalf("expected OnSummaryReady callback, got %q", v)
+	}
+
+	// Seek to 400s so remaining batch(es) pick up the hot-injected summary.
+	sched.UpdatePlayhead(395_000, 1.0)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sched.TranslationsSnapshot()[19] != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sched.Close()
+
+	mu.Lock()
+	sizes := append([]int(nil), batchSizes...)
+	seen := append([]string(nil), summariesSeen...)
+	earliestBatchAt := batchCallTimes[0]
+	for _, ts := range batchCallTimes[1:] {
+		if ts.Before(earliestBatchAt) {
+			earliestBatchAt = ts
+		}
+	}
+	sumDoneAt := sumFinishTime
+	mu.Unlock()
+
+	if !earliestBatchAt.Before(sumDoneAt) {
+		t.Fatalf("expected initial batch (%v) to run before slow summary finished (%v)", earliestBatchAt, sumDoneAt)
+	}
+	// Adaptive batching over 20 cues: first-screen 4 + second batch 12 (concurrent), then seek batch 4.
+	if len(sizes) != 3 || !((sizes[0] == 4 && sizes[1] == 12) || (sizes[0] == 12 && sizes[1] == 4)) || sizes[2] != 4 {
+		t.Fatalf("expected adaptive batch sizes {4, 12} then 4, got %v", sizes)
+	}
+	if !strings.Contains(seen[len(seen)-1], "Hot-injected context summary.") {
+		t.Fatalf("expected later batch after seek to receive hot-injected summary, got %q", seen[len(seen)-1])
+	}
+}
+
+func TestSegmentationAndContextSummaryDiskCache(t *testing.T) {
+	dir := t.TempDir()
+	raw := []RawCue{
+		{StartMs: 0, EndMs: 500, Text: "Hello"},
+		{StartMs: 500, EndMs: 1200, Text: "world"},
+	}
+	segOut := []RawCue{
+		{StartMs: 0, EndMs: 1200, Text: "Hello world."},
+	}
+
+	segKey := SegmentationCacheKey("youtube", "vid-1", "en", "en", raw)
+	if !strings.HasPrefix(segKey, "seg-") {
+		t.Fatalf("unexpected seg key prefix: %q", segKey)
+	}
+	if err := SaveCachedSegmentation(dir, segKey, segOut); err != nil {
+		t.Fatalf("SaveCachedSegmentation: %v", err)
+	}
+	loadedSeg, ok := LoadCachedSegmentation(dir, segKey)
+	if !ok || !slices.Equal(loadedSeg, segOut) {
+		t.Fatalf("LoadCachedSegmentation = %+v, %v", loadedSeg, ok)
+	}
+
+	ctxKey := ContextSummaryCacheKey("youtube", "vid-1", "Demo Title", segOut)
+	if !strings.HasPrefix(ctxKey, "ctxsum-") {
+		t.Fatalf("unexpected ctxsum key prefix: %q", ctxKey)
+	}
+	if err := SaveCachedContextSummary(dir, ctxKey, "Concise video context."); err != nil {
+		t.Fatalf("SaveCachedContextSummary: %v", err)
+	}
+	loadedCtx, ok := LoadCachedContextSummary(dir, ctxKey)
+	if !ok || loadedCtx != "Concise video context." {
+		t.Fatalf("LoadCachedContextSummary = %q, %v", loadedCtx, ok)
+	}
+
+	cnt, bytes := CacheStats(dir)
+	if cnt != 2 || bytes <= 0 {
+		t.Fatalf("expected 2 cache entries (seg + ctxsum), got cnt=%d bytes=%d", cnt, bytes)
+	}
+	if err := ClearCache(dir); err != nil {
+		t.Fatalf("ClearCache: %v", err)
+	}
+	if cntAfter, _ := CacheStats(dir); cntAfter != 0 {
+		t.Fatalf("expected 0 cache entries after ClearCache, got %d", cntAfter)
 	}
 }

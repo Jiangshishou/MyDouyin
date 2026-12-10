@@ -159,11 +159,13 @@ type TranscriptSubtitles struct {
 	Segments         []TranscriptSegment `json:"segments"`
 }
 
-// Client talks to Read Frog's Better Auth and oRPC endpoints using the user's session token.
+// Client talks to Read Frog's Better Auth and oRPC endpoints using the user's session token,
+// or routes requests to a user-configured CustomProvider when Provider is non-nil.
 type Client struct {
-	APIURL string
-	Token  string
-	HTTP   *http.Client
+	APIURL   string
+	Token    string
+	HTTP     *http.Client
+	Provider *CustomProvider
 }
 
 func NewClient(apiURL, token string, hc *http.Client) *Client {
@@ -441,11 +443,17 @@ func (c *Client) StreamVideoSubtitleText(ctx context.Context, modelID, instructi
 // StreamVideoSubtitleTextWithOpts streams text from /api/rpc/hostedAi/videoSubtitles/streamText
 // with structured instruction parts (for prompt caching), model tier, and reasoning effort.
 func (c *Client) StreamVideoSubtitleTextWithOpts(ctx context.Context, opts StreamOptions, prompt string) (string, error) {
+	if c != nil && c.Provider != nil {
+		return c.streamCustomProvider(ctx, opts, prompt)
+	}
 	return c.streamHostedAI(ctx, "hostedAi/videoSubtitles/streamText", opts, prompt)
 }
 
 // StreamVideoSegmentation streams VTT segmentation from /api/rpc/hostedAi/videoSubtitles/streamSegmentation.
 func (c *Client) StreamVideoSegmentation(ctx context.Context, opts StreamOptions, prompt string) (string, error) {
+	if c != nil && c.Provider != nil {
+		return c.streamCustomProvider(ctx, opts, prompt)
+	}
 	return c.streamHostedAI(ctx, "hostedAi/videoSubtitles/streamSegmentation", opts, prompt)
 }
 

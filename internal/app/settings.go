@@ -210,7 +210,7 @@ func (s settings) equal(other settings) bool {
 			vy = *y
 			vy.SubtitleConfig = vy.SubtitleConfig.Normalized()
 		}
-		return vx == vy
+		return vx.Customized == vy.Customized && vx.SubtitleConfig.Equal(vy.SubtitleConfig)
 	}
 	return s.AutoNext == other.AutoNext &&
 		s.ReverseNext == other.ReverseNext &&
@@ -548,7 +548,7 @@ func (a *app) loadSettings(file string) {
 	if s.ReadFrog != nil {
 		a.rf.cfg = s.ReadFrog.SubtitleConfig.Normalized()
 		a.rf.cfgReady = true
-		a.rf.cfgCustomized = s.ReadFrog.Customized || a.rf.cfg != readfrog.DefaultSubtitleConfig().Normalized()
+		a.rf.cfgCustomized = s.ReadFrog.Customized || !a.rf.cfg.Equal(readfrog.DefaultSubtitleConfig().Normalized())
 	} else {
 		a.rf.cfg = readfrog.DefaultSubtitleConfig()
 		a.rf.cfgReady = true
@@ -650,10 +650,10 @@ func (a *app) current() settings {
 		aiSubCfg = &norm
 	}
 	var rfCfg *rfSaved
-	if norm := a.rfConfig(); a.rf.cfgCustomized || norm != readfrog.DefaultSubtitleConfig().Normalized() {
+	if norm := a.rfConfig(); a.rf.cfgCustomized || !norm.Equal(readfrog.DefaultSubtitleConfig().Normalized()) {
 		rfCfg = &rfSaved{
 			Customized:     a.rf.cfgCustomized,
-			SubtitleConfig: norm,
+			SubtitleConfig: norm.Clone(),
 		}
 	}
 	boostRate := a.boostRateValue()
@@ -1131,6 +1131,9 @@ func (a *app) settingsDialog(c *ui.Context) {
 						}
 						ui.Text(c, tl(sec.title)).FontSize(11).FontWeight(600).TextColor(pal.faint).Padding(topMargin, 10, 3, 10).SingleLine()
 						for _, p := range sec.pages {
+							if p == settingsReadFrog && !a.rfPluginEnabled() {
+								continue
+							}
 							name := settingsPageNames[p]
 							on := !searching && p == a.settingsPage
 							b := ui.ButtonBase(c.Key("settings-nav-"+name)).Role(ui.RoleTab).AccessSelected(on).Label(tl(name)).
@@ -1579,8 +1582,10 @@ func (a *app) settingsSearchResults(s *settingsUI) {
 	a.settingsPluginsBody(s)
 	s.breadcrumb = "播放与弹幕"
 	a.settingsWatchBody(s)
-	s.breadcrumb = "Read Frog"
-	a.readFrogSettingsBody(s)
+	if a.rfPluginEnabled() {
+		s.breadcrumb = "Read Frog"
+		a.readFrogSettingsBody(s)
+	}
 	s.breadcrumb = "外观与窗口"
 	a.settingsLookBody(s)
 	s.breadcrumb = "网络与互联"

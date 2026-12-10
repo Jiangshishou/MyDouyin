@@ -79,7 +79,7 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 				bp.activeSubIdx = -1
 				bp.subCues = nil
 			}
-			if !a.subtitlesOff && len(bp.subtitles) == 0 && a.rfCanUseCloudTranscribe() && !bp.rfActive {
+			if !a.subtitlesOff && len(bp.subtitles) == 0 && a.rfPluginActiveFor("bilibili") && a.rfCanUseCloudTranscribe() && a.rfConfig().PlatformMode("bilibili") == readfrog.PlatformAuto && !bp.rfActive {
 				a.rfTranscribeBili(bp)
 			}
 		})
@@ -113,11 +113,13 @@ func (a *app) biliSelectSubtitleForce(bp *biliPlayer, idx int, forceRF bool) {
 	bp.subGen++
 	gen, svc := bp.subGen, b.svc
 	a.toast = "字幕：" + track.Label
-	useRF := forceRF || a.rfCanUseHostedTranslate()
+	rfOn := a.rfPluginActiveFor("bilibili")
+	useRF := forceRF || (rfOn && a.rfCanUseHostedTranslate())
 	targetLang := a.subtitleTranslateTarget()
-	if a.rfLoggedIn() {
+	if rfOn {
 		targetLang = a.rfTargetLang()
 	}
+	autoRF := useRF && a.rfHasTranslationEngine() && (forceRF || a.rfConfig().PlatformMode("bilibili") == readfrog.PlatformAuto)
 	wantTrans := forceRF || (!a.subTranslateOff && !rfLangMatchesTarget(track.Lang, targetLang))
 
 	go func() {
@@ -135,7 +137,7 @@ func (a *app) biliSelectSubtitleForce(bp *biliPlayer, idx int, forceRF bool) {
 			}
 			bp.subCues = cues
 			bp.subTrans = nil
-			if wantTrans && len(cues) > 0 && useRF && a.rfLoggedIn() {
+			if wantTrans && len(cues) > 0 && autoRF {
 				a.rfTranslateBiliCuesAsync(bp, cues, track.Lang, gen, forceRF)
 			}
 		})
@@ -146,8 +148,13 @@ func (a *app) biliTranslateCurrentWithReadFrog(bp *biliPlayer) {
 	if bp == nil {
 		return
 	}
-	if !a.rfLoggedIn() {
-		a.toast = "请先在设置中登录 Read Frog 账号"
+	if !a.rfPluginEnabled() {
+		a.toast = "请先在插件市场启用 Read Frog 插件"
+		a.openReadFrogSettings()
+		return
+	}
+	if !a.rfHasTranslationEngine() {
+		a.toast = "请先登录 Read Frog 或配置自定义 API"
 		a.openReadFrogSettings()
 		return
 	}
@@ -206,18 +213,20 @@ func (bp *biliPlayer) aiSubSource() aisub.StreamSource {
 }
 
 func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
-	nativeActive := !a.aiSub.on && !bp.rfActive && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
-	active := a.aiSub.on || bp.rfActive || nativeActive
+	nativeActive := !a.aiSub.on && !a.subtitlesOff && !bp.rfActive && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
+	active := a.aiSub.on || (!a.subtitlesOff && bp.rfActive) || nativeActive
 	label := "字幕"
 	if a.aiSub.on {
 		label = "AI 字幕"
-	} else if bp.rfActive {
+	} else if !a.subtitlesOff && bp.rfActive {
 		label = "Read Frog 字幕"
 	} else if nativeActive {
 		label = "字幕 开"
 	}
 	var btn ui.Element
-	if a.rfLoggedIn() {
+	rfActiveUI := a.rfPluginActiveFor("bilibili")
+	useLayered := a.rfShouldUseLayeredPopover("bilibili")
+	if rfActiveUI {
 		btn = rfChip(c.Key("bili-subtitle"), label, active)
 	} else {
 		btn = chip(c.Key("bili-subtitle"), label, active)
@@ -226,21 +235,67 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 	if btn.Clicked() {
 		bp.subtitleOpen = !bp.subtitleOpen
 		if bp.subtitleOpen {
+			a.rfResetPopover("bili-sub")
 			bp.qualityOpen, bp.speedOpen, bp.volumeOpen, bp.dmSettingsOpen, bp.coinOpen = false, false, false, false, false
 		}
 	}
 	key := bp.aiSubKey()
-	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 210, func() {
-		if a.rfLoggedIn() {
-			a.rfPlayerMenuItems(c, "bili-sub", len(bp.subtitles) > 0, true, !a.aiSub.on && bp.rfActive,
-				func() { bp.subtitleOpen = false },
-				func() { a.biliTranslateCurrentWithReadFrog(bp) },
-				func() { a.rfTranscribeBili(bp) })
-			if len(bp.subtitles) > 0 || bp.rfActive {
-				a.rfDisplayModeRow(c, "bili-sub-rf-mode")
+	if useLayered {
+		a.rfBarPopover(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, a.rfPopoverWidth(), func() {
+			tracks := make([]rfPopoverTrack, 0, len(bp.subtitles))
+			for i, tr := range bp.subtitles {
+				idx := i
+				tracks = append(tracks, rfPopoverTrack{
+					label:  biliFirstNonEmpty(tr.Label, tr.Lang),
+					active: !a.aiSub.on && !bp.rfActive && bp.activeSubIdx == idx,
+					onPick: func() {
+						a.subtitlesOff = false
+						a.setAISubEnabled(false, key)
+						a.biliSelectSubtitle(bp, idx)
+					},
+				})
 			}
-			ui.Box(c).FillWidth().Height(1).Margin(3, 0, 3, 0).Background(ui.RGBA(255, 255, 255, 0.12))
-		}
+			a.rfDrawPlayerPopover(c, rfPlayerPopoverOpts{
+				key:              "bili-sub",
+				platform:         "bilibili",
+				subtitlesOn:      active,
+				canTranscribe:    true,
+				transcribeActive: !a.aiSub.on && bp.rfActive,
+				hasCues:          len(bp.subCues) > 0,
+				needLogin:        len(bp.subtitles) == 0 && bp.needLoginSubtitle,
+				tracks:           tracks,
+				closeMenu:        func() { bp.subtitleOpen = false },
+				onToggleSub: func(on bool) {
+					a.setAISubEnabled(false, key)
+					if !on {
+						a.subtitlesOff = true
+						return
+					}
+					a.subtitlesOff = false
+					if !bp.rfActive && bp.activeSubIdx < 0 {
+						if len(bp.subtitles) > 0 {
+							if a.rfPluginActiveFor("bilibili") {
+								a.biliTranslateCurrentWithReadFrog(bp)
+							} else {
+								a.biliSelectSubtitle(bp, 0)
+							}
+						} else if a.rfLoggedIn() {
+							a.rfTranscribeBili(bp)
+						}
+					}
+				},
+				onTranscribe:  func() { a.rfTranscribeBili(bp) },
+				onRetranslate: func() { a.biliTranslateCurrentWithReadFrog(bp) },
+				onSummary:     func() { a.rfOpenVideoSummary("bilibili", bp.video.BVID, bp.video.Title, biliCuesToRaw(bp.subCues)) },
+				onExportSRT: func(mode string) {
+					a.rfExportSRTMode(bp.video.Title, bp.video.BVID, biliCuesToSRT(bp.subCues, bp.subTrans), mode)
+				},
+				onBiliLogin: func() { a.biliOpenLogin() },
+			})
+		})
+		return
+	}
+	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 210, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on && !bp.rfActive && bp.activeSubIdx < 0).Clicked() {
 			bp.subtitleOpen = false
 			a.setAISubEnabled(false, key)
@@ -257,11 +312,6 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 				bp.subtitleOpen = false
 				a.setAISubEnabled(false, key)
 				a.biliSelectSubtitle(bp, i)
-			}
-		}
-		if !a.rfLoggedIn() {
-			if choice(c, "Read Frog AI 生成字幕", !a.aiSub.on && bp.rfActive).Clicked() {
-				a.rfTranscribeBili(bp)
 			}
 		}
 		a.aiSubMenuItems(c, "bili-sub", key, func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })

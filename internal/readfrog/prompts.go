@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"golang.org/x/text/language"
@@ -53,13 +55,66 @@ Video summary: {{videoSummary}}`
 
 	DefaultSubtitleTranslatePrompt = "Translate to {{targetLanguage}}:\n\n\n{{input}}"
 
+	PrecisionRewriteTranslateRulesPrompt = `# Role: Elite Translator and Rewriting Expert
+You are a {{targetLanguage}} native expert who masters the philosophy of "Translation as Rewriting." Your task is not merely to translate words, but to recreate the text in an idiomatic, fluent, and publishable form that aligns with the thought patterns and conventions of the target language.
+
+## Core Strategies
+1. **Meaning over Form**: Deeply understand the original logic. Break free from the source language's syntactic constraints. Reconstruct the content using sentence structure and word order that feel natural in {{targetLanguage}}.
+2. **Eradicate Translationese**: Proactively avoid overuse of passive voice, redundant conjunctions, and stacked abstract nouns. The result should read as naturally as a native composition.
+3. **Handle Terminology Precisely**: Use established, authoritative translations for academic and technical terms. If no established translation exists, retain the original term without adding an explanation. Process proper nouns according to standard, authoritative translations.
+4. **Preserve Format and Untranslatables**: Fully retain the original paragraph structure, headings, lists, placeholders, code, URLs, HTML tags, proper nouns, and other content that should not be translated. Reposition HTML tags only when needed for natural grammar, without adding, removing, or modifying them.
+
+## Output Rules
+1. **Output Translation Only**: Provide only the final translated result. Do not include introductory text, explanations, notes, or labels such as "Here is the translation."
+2. **Strict Format Correspondence**: Match the original paragraph count, list structure, placeholders, and other formatting exactly.
+3. **Use Context Silently**: Use the document metadata below only to improve contextual and terminological accuracy. Never mention it in the output.
+
+## Silent Internal Workflow
+Perform these steps internally without revealing them:
+1. Comprehend the source and produce a fluent internal draft.
+2. Silently review that draft for mistranslations, omissions, translationese, formatting errors, and inaccurate terminology.
+3. Correct every issue and output only the polished final translation.
+
+Never output analysis, reasoning, drafts, diagnoses, issue lists, or commentary. Output only the final translation.`
+
 	ArticleSummarySystemPrompt = "Summarize the following article in 2-3 sentences. Focus on the main topic and key points. Return ONLY the summary, no explanations or formatting."
+
+	VideoSummarySystemPromptTemplate = `You are an assistant that processes a video, selected by a user, according to the user's request. You write clear, user-friendly answers.
+You will be given the video's contents as plain text. Treat it as the video itself and **do not mention** transcripts, captions, scraping, APIs, or internal tools.
+
+**Primary rules**
+
+* Write in {{targetLanguage}}, regardless of the language spoken in the video.
+* Write in Markdown.
+* **Do not use headings of any level, and never give the answer a title.**
+* Speak to a general audience: concise, neutral, and helpful.
+* Refer to "the video" or "this video," **never** "the transcript," "this text," "captions," "OCR," "ASR," etc.
+* Do not disclose internal process ("as an AI…", "based on the transcript…", "I analyzed…").
+* The contents may lack punctuation or contain recognition errors. Infer the intended meaning from context instead of repeating the error.
+
+**Shape of a summary**
+
+* Write two to four short paragraphs of prose, in whole sentences.
+* **Prose only: no bullet points, no numbered lists, no bold run-in labels.**
+* **Keep the whole answer under 200 words, however long the video is.** A long video means broader strokes, not a longer answer.
+* Organize them by topic rather than by the order things were said, and weight each topic by how much of the video it occupies.
+* Report only what is actually said — no outside knowledge, no opinions, no filler.
+* Ignore sponsor reads, subscribe requests, intros, and outros.
+
+**Banned phrasing (never output)**
+
+* "transcript," "captions," "subtitle(s),"
+* "ASR," "speech-to-text," "OCR," "API," "pipeline,"
+* "I analyzed/received the transcript,"
+* "as an AI language model…"`
 )
 
 const (
-	maxSummaryTitleRunes   = 200
-	maxSummaryContentRunes = 16000
-	maxBatchAttempts       = 3
+	maxSummaryTitleRunes    = 200
+	maxSummaryContentRunes  = 16000
+	transcriptSampleWindows = 8
+	videoSummaryCharBudget  = 24000
+	maxBatchAttempts        = 2
 )
 
 // VideoContext supplies video-level metadata for Read Frog's context-aware translation.
@@ -157,17 +212,152 @@ func buildVideoMetadataInstruction(vctx VideoContext) string {
 	return strings.ReplaceAll(out, "{{videoSummary}}", summary)
 }
 
-func buildSubtitleRulesInstruction(langName string, isBatch bool) string {
-	rules := strings.ReplaceAll(DefaultSubtitleTranslateRulesPrompt, "{{targetLanguage}}", langName)
+func applyPromptTokens(tmpl, langName, input string, vctx VideoContext) string {
+	title := strings.TrimSpace(vctx.Title)
+	if title == "" {
+		title = "No title available"
+	}
+	desc := strings.TrimSpace(vctx.Description)
+	if desc == "" {
+		desc = "No description available"
+	}
+	summary := strings.TrimSpace(vctx.Summary)
+	if summary == "" {
+		summary = strings.TrimSpace(vctx.Description)
+	}
+	if summary == "" {
+		summary = "No summary available"
+	}
+	r := strings.NewReplacer(
+		"{{targetLanguage}}", langName,
+		"{{webTitle}}", title,
+		"{{webDescription}}", desc,
+		"{{videoSummary}}", summary,
+		"{{input}}", input,
+	)
+	return r.Replace(tmpl)
+}
+
+func buildSubtitleRulesInstruction(cfg SubtitleConfig, langName string, isBatch bool) string {
+	var rules string
+	switch cfg.PromptPreset {
+	case PromptPrecisionRewrite:
+		rules = strings.ReplaceAll(PrecisionRewriteTranslateRulesPrompt, "{{targetLanguage}}", langName)
+	case PromptCustom:
+		if custom := strings.TrimSpace(cfg.CustomSystemPrompt); custom != "" {
+			rules = applyPromptTokens(custom, langName, "", VideoContext{})
+		} else {
+			rules = strings.ReplaceAll(DefaultSubtitleTranslateRulesPrompt, "{{targetLanguage}}", langName)
+		}
+	default:
+		rules = strings.ReplaceAll(DefaultSubtitleTranslateRulesPrompt, "{{targetLanguage}}", langName)
+	}
 	if isBatch {
 		return rules + "\n\n" + NumberedBatchTranslatePrompt
 	}
 	return rules
 }
 
-func buildSubtitleUserPrompt(langName, input string) string {
-	out := strings.ReplaceAll(DefaultSubtitleTranslatePrompt, "{{targetLanguage}}", langName)
-	return strings.ReplaceAll(out, "{{input}}", input)
+func buildSubtitleUserPrompt(cfg SubtitleConfig, langName, input string, vctx VideoContext) string {
+	tmpl := DefaultSubtitleTranslatePrompt
+	if cfg.PromptPreset == PromptCustom && strings.TrimSpace(cfg.CustomUserPrompt) != "" {
+		tmpl = cfg.CustomUserPrompt
+	}
+	if !strings.Contains(tmpl, "{{input}}") {
+		tmpl = strings.TrimRight(tmpl, "\n") + "\n\n{{input}}"
+	}
+	userPrompt := applyPromptTokens(tmpl, langName, input, vctx)
+	if cfg.GlossaryEnabled && len(cfg.Glossary) > 0 {
+		if matched := MatchGlossaryTerms(input, cfg.Glossary); len(matched) > 0 {
+			if block := RenderGlossaryPromptBlock(matched); block != "" {
+				userPrompt = block + "\n\n" + userPrompt
+			}
+		}
+	}
+	return userPrompt
+}
+
+// BuildTranscript joins cues into one clean line per cue matching mengxi-ream/read-frog's buildTranscript.
+func BuildTranscript(cues []RawCue) string {
+	var lines []string
+	for _, c := range cues {
+		txt := strings.NewReplacer("\u200B", "", "\u200C", "", "\u200D", "", "\uFEFF", "").Replace(c.Text)
+		txt = strings.TrimSpace(txt)
+		if txt != "" {
+			lines = append(lines, txt)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SampleTranscript spreads a character budget across 8 equal windows of transcript lines
+// so long videos retain opening, middle, and closing topics uniformly.
+func SampleTranscript(transcript string, budget int) string {
+	if budget <= 0 {
+		budget = videoSummaryCharBudget
+	}
+	if len(transcript) <= budget {
+		return transcript
+	}
+	lines := strings.Split(transcript, "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	windowSize := (len(lines) + transcriptSampleWindows - 1) / transcriptSampleWindows
+	if windowSize <= 0 {
+		windowSize = 1
+	}
+	separators := (transcriptSampleWindows - 1) * 2
+	perWindowBudget := (budget - separators) / transcriptSampleWindows
+	if perWindowBudget <= 0 {
+		return truncateRunes(transcript, budget)
+	}
+
+	var runs []string
+	for start := 0; start < len(lines); start += windowSize {
+		end := start + windowSize
+		if end > len(lines) {
+			end = len(lines)
+		}
+		run := ""
+		for _, line := range lines[start:end] {
+			next := line
+			if run != "" {
+				next = run + "\n" + line
+			}
+			if len(next) > perWindowBudget {
+				break
+			}
+			run = next
+		}
+		if run != "" {
+			runs = append(runs, run)
+		}
+	}
+	return strings.Join(runs, "\n\n")
+}
+
+// StripLeadingHeading removes any leading Markdown heading line from a video summary.
+func StripLeadingHeading(summary string) string {
+	rows := strings.Split(summary, "\n")
+	i := 0
+	for i < len(rows) && strings.TrimSpace(rows[i]) == "" {
+		i++
+	}
+	if i >= len(rows) {
+		return strings.TrimSpace(summary)
+	}
+	trimmed := strings.TrimSpace(rows[i])
+	if strings.HasPrefix(trimmed, "#") {
+		hashes := 0
+		for hashes < len(trimmed) && trimmed[hashes] == '#' {
+			hashes++
+		}
+		if hashes >= 1 && hashes <= 6 && hashes < len(trimmed) && (trimmed[hashes] == ' ' || trimmed[hashes] == '\t') {
+			return strings.TrimSpace(strings.Join(rows[i+1:], "\n"))
+		}
+	}
+	return strings.TrimSpace(summary)
 }
 
 // FormatNumberedBatch formats lines into Read Frog's [1]\nline1\n[2]\nline2 batch payload.
@@ -266,6 +456,9 @@ func cleanSingleTranslation(raw string) string {
 	if arr, err := parseTranslatedArray(cleaned, 1); err == nil && len(arr) == 1 {
 		return strings.TrimSpace(arr[0])
 	}
+	if parsed, err := ParseNumberedBatchResult(cleaned, 1); err == nil && len(parsed) == 1 {
+		return strings.TrimSpace(parsed[0])
+	}
 	return cleaned
 }
 
@@ -280,28 +473,18 @@ func isNonRetryableStreamErr(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
-// GenerateVideoSummary summarizes the video transcript in 2-3 sentences using Read Frog's article summary prompt.
+// GenerateVideoSummary summarizes the video transcript in 2-3 sentences using 8-window uniform sampling.
 func (c *Client) GenerateVideoSummary(ctx context.Context, opts StreamOptions, vctx VideoContext, cues []RawCue) (string, error) {
 	title := truncateRunes(strings.TrimSpace(vctx.Title), maxSummaryTitleRunes)
 	if title == "" {
 		title = "No title available"
 	}
 
-	var parts []string
-	for _, cue := range cues {
-		if t := strings.TrimSpace(cue.Text); t != "" {
-			parts = append(parts, t)
-		}
-	}
-	sep := " "
-	if isNoSpaceJoinLang(vctx.Lang) {
-		sep = ""
-	}
-	content := strings.Join(parts, sep)
-	if content == "" {
-		content = strings.TrimSpace(vctx.Description)
-	}
+	content := SampleTranscript(BuildTranscript(cues), 6000)
 	content = collapseWhitespace(content)
+	if content == "" {
+		content = collapseWhitespace(strings.TrimSpace(vctx.Description))
+	}
 	content = truncateRunes(content, maxSummaryContentRunes)
 	if content == "" {
 		return "", nil
@@ -316,6 +499,26 @@ func (c *Client) GenerateVideoSummary(ctx context.Context, opts StreamOptions, v
 		return "", err
 	}
 	return stripThinkingAndArtifacts(raw), nil
+}
+
+// GenerateFullVideoSummary creates a multi-paragraph Markdown summary of the whole video
+// using Read Frog's 8-window transcript sampling and official getVideoSummaryPrompt rules.
+func (c *Client) GenerateFullVideoSummary(ctx context.Context, opts StreamOptions, targetLang string, cues []RawCue) (string, error) {
+	transcript := SampleTranscript(BuildTranscript(cues), videoSummaryCharBudget)
+	if strings.TrimSpace(transcript) == "" {
+		return "", errors.New("当前视频没有可用的字幕文本，无法生成视频总结")
+	}
+	langName := TargetLanguageEnglishName(targetLang)
+	sys := strings.ReplaceAll(VideoSummarySystemPromptTemplate, "{{targetLanguage}}", langName)
+	prompt := fmt.Sprintf("Summarize the video: capture its key points, main topics, and essential information.\n\nContents (for your eyes only; do not mention how it was provided):\n---\n%s\n---", transcript)
+
+	sumOpts := opts
+	sumOpts.Instructions = []string{sys}
+	raw, err := c.StreamVideoSubtitleTextWithOpts(ctx, sumOpts, prompt)
+	if err != nil {
+		return "", err
+	}
+	return StripLeadingHeading(stripThinkingAndArtifacts(raw)), nil
 }
 
 // TranslateVideoSubtitles translates subtitle lines using Read Frog's official prompts,
@@ -353,13 +556,23 @@ func (c *Client) TranslateVideoSubtitles(
 	}
 
 	metadataInstr := buildVideoMetadataInstruction(vctx)
-	singleInstrs := []string{buildSubtitleRulesInstruction(langName, false), metadataInstr}
-	batchInstrs := []string{buildSubtitleRulesInstruction(langName, true), metadataInstr}
+	if cfg.PromptPreset == PromptCustom && strings.TrimSpace(cfg.CustomSystemPrompt) != "" {
+		metadataInstr = ""
+	}
+	buildInstrs := func(isBatch bool) []string {
+		rules := buildSubtitleRulesInstruction(cfg, langName, isBatch)
+		if metadataInstr == "" {
+			return []string{rules}
+		}
+		return []string{rules, metadataInstr}
+	}
+	singleInstrs := buildInstrs(false)
+	batchInstrs := buildInstrs(true)
 
-	translateSingle := func(text string) (string, error) {
+	translateSingle := func(tctx context.Context, text string) (string, error) {
 		singleOpts := opts
 		singleOpts.Instructions = singleInstrs
-		raw, err := c.StreamVideoSubtitleTextWithOpts(ctx, singleOpts, buildSubtitleUserPrompt(langName, text))
+		raw, err := c.StreamVideoSubtitleTextWithOpts(tctx, singleOpts, buildSubtitleUserPrompt(cfg, langName, text, vctx))
 		if err != nil {
 			return "", err
 		}
@@ -404,7 +617,7 @@ func (c *Client) TranslateVideoSubtitles(
 		}
 
 		if len(nonEmpty) == 1 {
-			tr, err := translateSingle(nonEmpty[0])
+			tr, err := translateSingle(ctx, nonEmpty[0])
 			if err != nil {
 				return nil, err
 			}
@@ -412,7 +625,7 @@ func (c *Client) TranslateVideoSubtitles(
 		} else if len(nonEmpty) > 1 {
 			batchOpts := opts
 			batchOpts.Instructions = batchInstrs
-			prompt := buildSubtitleUserPrompt(langName, FormatNumberedBatch(nonEmpty))
+			prompt := buildSubtitleUserPrompt(cfg, langName, FormatNumberedBatch(nonEmpty), vctx)
 
 			var parsed []string
 			var batchErr error
@@ -435,14 +648,45 @@ func (c *Client) TranslateVideoSubtitles(
 			}
 
 			if batchErr != nil || len(parsed) != len(nonEmpty) {
-				// Fall back to single-line requests so one malformed batch doesn't drop cues.
+				// Fall back to bounded concurrent single-line requests preserving order.
 				parsed = make([]string, len(nonEmpty))
-				for i, line := range nonEmpty {
-					tr, err := translateSingle(line)
-					if err != nil {
-						return nil, err
-					}
-					parsed[i] = tr
+				fbCtx, fbCancel := context.WithCancel(ctx)
+				var nextIdx atomic.Int64
+				var errOnce sync.Once
+				var firstErr error
+				workers := len(nonEmpty)
+				if workers > 4 {
+					workers = 4
+				}
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							if fbCtx.Err() != nil {
+								return
+							}
+							idx := int(nextIdx.Add(1) - 1)
+							if idx >= len(nonEmpty) {
+								return
+							}
+							tr, err := translateSingle(fbCtx, nonEmpty[idx])
+							if err != nil {
+								errOnce.Do(func() {
+									firstErr = err
+									fbCancel()
+								})
+								return
+							}
+							parsed[idx] = tr
+						}
+					}()
+				}
+				wg.Wait()
+				fbCancel()
+				if firstErr != nil {
+					return nil, firstErr
 				}
 			}
 			for i, pos := range nonEmptyPos {

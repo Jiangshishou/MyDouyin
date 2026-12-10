@@ -103,6 +103,9 @@ func (a *app) closeAISubSession() {
 func (a *app) setAISubEnabled(on bool, currentKey string) {
 	if on {
 		a.rfSyncAISubFields()
+		if !a.rfPluginEnabled() && a.aiSub.cfg.TranslateMode == aisub.TranslateReadFrog {
+			a.aiSub.cfg.TranslateMode = aisub.TranslateFree
+		}
 		if err := a.aiSub.cfg.Validate(); err != nil {
 			a.toast = "请先配置 AI 字幕：" + err.Error()
 			a.openAISubSettings()
@@ -241,16 +244,26 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 		}
 	})
 	row("翻译方式", "默认使用内置免费翻译，也可改用自定义大模型接口", func() {
-		labels := make([]string, len(aiSubTranslateChoices))
-		cur := aiSubTranslateChoices[0].label
-		for i, ch := range aiSubTranslateChoices {
+		var choices []struct {
+			label string
+			mode  aisub.TranslateMode
+		}
+		for _, ch := range aiSubTranslateChoices {
+			if ch.mode == aisub.TranslateReadFrog && !a.rfPluginEnabled() {
+				continue
+			}
+			choices = append(choices, ch)
+		}
+		labels := make([]string, len(choices))
+		cur := choices[0].label
+		for i, ch := range choices {
 			labels[i] = ch.label
 			if ch.mode == a.aiSub.cfg.TranslateMode {
 				cur = ch.label
 			}
 		}
 		if trSelect(c.Key("aisub-tr-mode"), &cur, labels).Width(140).Label(tl("字幕翻译方式")).Changed() {
-			for _, ch := range aiSubTranslateChoices {
+			for _, ch := range choices {
 				if ch.label == cur {
 					a.aiSub.cfg.TranslateMode = ch.mode
 					break

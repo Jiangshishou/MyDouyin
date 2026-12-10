@@ -83,6 +83,51 @@ var rfBottomChoices = []struct {
 	{label: "高位 (28%)", percent: 28},
 }
 
+var rfPromptPresetChoices = []struct {
+	label string
+	value string
+}{
+	{label: "默认翻译", value: readfrog.PromptDefault},
+	{label: "精翻重构", value: readfrog.PromptPrecisionRewrite},
+	{label: "自定义提示词", value: readfrog.PromptCustom},
+}
+
+var rfPlatformModeChoices = []struct {
+	label string
+	value string
+}{
+	{label: "自动开启", value: readfrog.PlatformAuto},
+	{label: "手动开启", value: readfrog.PlatformManual},
+	{label: "关闭", value: readfrog.PlatformOff},
+}
+
+var rfLookAheadChoices = []struct {
+	label string
+	sec   int
+}{
+	{label: "30 秒", sec: 30},
+	{label: "60 秒", sec: 60},
+	{label: "120 秒", sec: 120},
+}
+
+var rfTimeoutChoices = []struct {
+	label string
+	sec   int
+}{
+	{label: "20 秒", sec: 20},
+	{label: "30 秒", sec: 30},
+	{label: "60 秒", sec: 60},
+}
+
+var rfProtocolChoices = []struct {
+	label string
+	value string
+}{
+	{label: "OpenAI 兼容", value: readfrog.ProtocolOpenAICompat},
+	{label: "Anthropic", value: readfrog.ProtocolAnthropic},
+	{label: "Google Gemini", value: readfrog.ProtocolGoogle},
+}
+
 func rfThinkingChoiceLabel(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "none":
@@ -100,6 +145,15 @@ func rfThinkingChoiceLabel(effort string) string {
 	default:
 		return "跟随模型默认"
 	}
+}
+
+func rfProtocolLabel(proto string) string {
+	for _, ch := range rfProtocolChoices {
+		if ch.value == proto {
+			return ch.label
+		}
+	}
+	return "OpenAI 兼容"
 }
 
 func rfParseHexColor(hex string, fallback ui.Color) ui.Color {
@@ -142,6 +196,17 @@ func rfFormatQuotaTimestamp(raw string, withClock bool) string {
 		}
 	}
 	return s
+}
+
+func rfFormatBytes(b int64) string {
+	switch {
+	case b >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(b)/(1024*1024))
+	case b >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(b)/1024)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 func (a *app) rfFontOptions(curFamily string) (opts []rfFontChoice, curLabel string, matched bool) {
@@ -200,8 +265,15 @@ func (a *app) applyCustomRFFont(raw string) {
 func (a *app) readFrogSettingsBody(s *settingsUI) {
 	c := s.c
 	a.rfEnsureConfig()
+	cfg := a.rfConfig()
 
 	s.group("账号与额度", func() {
+		s.row("启用 Read Frog 插件", "开启后用 Read Frog 接管视频字幕翻译、断句、术语表与视频总结；停用即恢复 MyDouyin 原生翻译", func() {
+			on := a.rfPluginEnabled()
+			if ui.Switch(c.Key("rf-plugin-en"), &on).Label(tl("启用 Read Frog 插件开关")).Changed() {
+				a.setRFPluginEnabled(on)
+			}
+		})
 		s.row("Read Frog 账号", a.rfStatusSummary(), func() {
 			ui.Row(c.Key("rf-acct-actions")).Wrap().Gap(6).Justify(ui.End).MaxWidth(280).AlignItems(ui.Center).Children(func() {
 				if a.rfLoggedIn() && a.rf.usage != nil && strings.TrimSpace(a.rf.usage.Plan) != "" {
@@ -249,116 +321,157 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 		})
 	}
 
-	s.group("模型与思考设置", func() {
-		type rfModelOpt struct {
-			id        string
-			tier      string
-			label     string
-			reasoning *readfrog.ReasoningCapability
+	s.group("模型与 API 服务", func() {
+		type rfEngineOpt struct {
+			id    string
+			label string
 		}
-		opts := []rfModelOpt{{id: "", label: "账号默认模型"}}
-		if a.rf.hosted != nil {
-			for _, m := range a.rf.hosted.Models {
-				if !m.Available {
-					continue
+		engineOpts := []rfEngineOpt{{id: readfrog.ProviderHostedID, label: "Read Frog 账号额度"}}
+		for _, p := range a.rf.providers {
+			engineOpts = append(engineOpts, rfEngineOpt{
+				id:    p.ID,
+				label: fmt.Sprintf("%s (%s)", p.DisplayName(), p.Model),
+			})
+		}
+		engineLabels := make([]string, len(engineOpts))
+		curEngineID := readfrog.ProviderHostedID
+		if cp := a.rfActiveCustomProvider(); cp != nil {
+			curEngineID = cp.ID
+		}
+		curEngineLabel := engineOpts[0].label
+		for i, o := range engineOpts {
+			engineLabels[i] = o.label
+			if o.id == curEngineID {
+				curEngineLabel = o.label
+			}
+		}
+		s.row("翻译引擎来源", "可使用 Read Frog 账号额度，或切换为下方添加的自定义 API", func() {
+			if trSelect(c.Key("rf-engine-src"), &curEngineLabel, engineLabels).Width(200).Label(tl("翻译引擎来源选择")).Changed() {
+				for _, o := range engineOpts {
+					if o.label == curEngineLabel {
+						a.rfSelectProvider(o.id)
+						break
+					}
 				}
-				lbl := m.Name
-				if m.Tier == "advance" {
-					lbl = fmt.Sprintf("%s (高级)", m.Name)
+			}
+		})
+
+		if curEngineID == readfrog.ProviderHostedID {
+			a.rfHostedModelRows(c, s.row)
+		}
+
+		s.row("自定义 API 提供商", a.rfCustomProvidersSummary(), func() {
+			btnLbl := onOff(a.rf.provFormOpen, "收起表单", "添加自定义 API")
+			if ui.Button(c.Key("rf-prov-add-toggle"), tl(btnLbl)).Clicked() {
+				if a.rf.provFormOpen {
+					a.rf.provFormOpen = false
+					a.rf.provEditID = ""
+				} else {
+					a.rfBeginNewCustomProvider()
 				}
-				opts = append(opts, rfModelOpt{
-					id:        m.ID,
-					tier:      m.Tier,
-					label:     lbl,
-					reasoning: m.Reasoning,
+			}
+		})
+		if !s.searching() && a.rf.provFormOpen {
+			a.rfCustomProviderForm(c, s.row)
+		}
+		if !s.searching() && len(a.rf.providers) > 0 {
+			for _, p := range a.rf.providers {
+				p := p
+				isActive := curEngineID == p.ID
+				sub := fmt.Sprintf("%s · %s · %s", tl(rfProtocolLabel(p.Protocol)), p.Model, p.BaseURL)
+				s.row(p.DisplayName(), sub, func() {
+					ui.Row(c.Key("rf-prov-act-" + p.ID)).Gap(6).AlignItems(ui.Center).Children(func() {
+						if isActive {
+							ui.Box(c).Height(24).PaddingX(8).Radius(6).Center().Background(pal.accent.Alpha(0.14)).Children(func() {
+								ui.Text(c, tl("当前使用")).FontSize(11.5).FontWeight(600).TextColor(pal.accent).SingleLine()
+							})
+						} else if ui.Button(c.Key("rf-prov-use-"+p.ID), tl("使用")).Clicked() {
+							a.rfSelectProvider(p.ID)
+						}
+						if ui.Button(c.Key("rf-prov-edit-"+p.ID), tl("编辑")).Clicked() {
+							a.rfBeginEditCustomProvider(p)
+						}
+						if ui.Button(c.Key("rf-prov-del-"+p.ID), tl("删除")).Clicked() {
+							a.rfDeleteCustomProvider(p.ID)
+						}
+					})
 				})
 			}
 		}
-		if len(opts) == 1 && a.rf.session.SelectedModel != "" {
-			opts = append(opts, rfModelOpt{id: a.rf.session.SelectedModel, label: a.rf.session.SelectedModel})
-		}
-		labels := make([]string, len(opts))
-		curOpt := opts[0]
-		for i, o := range opts {
-			labels[i] = o.label
-			if o.id == a.rf.session.SelectedModel {
-				curOpt = o
-			}
-		}
-		curLabel := curOpt.label
-		s.row("托管模型", "选择用于字幕翻译与智能断句的 Read Frog 托管模型", func() {
-			if trSelect(c.Key("rf-model"), &curLabel, labels).Width(190).Label(tl("Read Frog 托管模型")).Changed() {
-				for _, o := range opts {
-					if o.label == curLabel {
-						a.rf.session.SelectedModel = o.id
-						a.rf.session.ModelTier = o.tier
-						_ = readfrog.SaveSession(a.rfProfileDir(), a.rf.session)
-						a.rfSyncAISubFields()
-						break
-					}
-				}
-			}
-		})
-
-		type rfReasonOpt struct {
-			effort string
-			label  string
-		}
-		reasonOpts := []rfReasonOpt{{effort: "", label: "跟随模型默认"}}
-		var rawLevels []string
-		defLevel := ""
-		if curOpt.reasoning != nil && len(curOpt.reasoning.Levels) > 0 {
-			rawLevels = curOpt.reasoning.Levels
-			defLevel = strings.TrimSpace(curOpt.reasoning.Default)
-		} else {
-			for _, e := range readfrog.ValidThinkingEfforts {
-				if e != "" {
-					rawLevels = append(rawLevels, e)
-				}
-			}
-		}
-		for _, lv := range rawLevels {
-			lv = strings.TrimSpace(lv)
-			if lv == "" {
-				continue
-			}
-			lbl := rfThinkingChoiceLabel(lv)
-			if defLevel != "" && lv == defLevel {
-				lbl = fmt.Sprintf("%s (默认)", lbl)
-			}
-			reasonOpts = append(reasonOpts, rfReasonOpt{effort: lv, label: lbl})
-		}
-		reasonLabels := make([]string, len(reasonOpts))
-		curReason := a.rfSelectedReasoning(curOpt.id)
-		curReasonLabel := reasonOpts[0].label
-		for i, ro := range reasonOpts {
-			reasonLabels[i] = ro.label
-			if ro.effort == curReason {
-				curReasonLabel = ro.label
-			}
-		}
-		s.row("思考程度", "调节模型推理深度，按所选模型独立保存设置", func() {
-			if len(rawLevels) <= 1 && curOpt.reasoning != nil {
-				ui.Text(c, tl("当前模型不支持调节")).FontSize(12).TextColor(pal.muted).SingleLine()
-				return
-			}
-			if trSelect(c.Key("rf-reasoning"), &curReasonLabel, reasonLabels).Width(170).Label(tl("思考程度选择")).Changed() {
-				for _, ro := range reasonOpts {
-					if ro.label == curReasonLabel {
-						a.rfSetModelReasoning(curOpt.id, ro.effort)
-						break
-					}
-				}
-			}
-		})
 	})
 
-	cfg := a.rfConfig()
 	s.group("视频翻译设置", func() {
-		s.row("自动翻译视频字幕", "在 YouTube、B 站与 TikTok 自动使用 Read Frog 翻译非目标语言字幕", func() {
-			on := cfg.AutoTranslate
-			if ui.Switch(c.Key("rf-auto-tr"), &on).Label(tl("自动翻译视频字幕开关")).Changed() {
-				a.rf.cfg.AutoTranslate = on
+		a.rfPlatformModeRow(s, "YouTube 默认行为", "控制 YouTube 播放时的默认字幕翻译行为", "rf-plat-yt", cfg.Platforms.YouTube, func(m string) {
+			a.rf.cfg.Platforms.YouTube = m
+			a.rfTouchConfig()
+		})
+		a.rfPlatformModeRow(s, "哔哩哔哩默认行为", "控制 B 站播放时的默认字幕翻译行为", "rf-plat-bili", cfg.Platforms.Bilibili, func(m string) {
+			a.rf.cfg.Platforms.Bilibili = m
+			a.rfTouchConfig()
+		})
+		a.rfPlatformModeRow(s, "TikTok 默认行为", "控制 TikTok 播放时的默认字幕翻译行为", "rf-plat-tt", cfg.Platforms.TikTok, func(m string) {
+			a.rf.cfg.Platforms.TikTok = m
+			a.rfTouchConfig()
+		})
+
+		s.row("提示词预设", "默认翻译忠实还原；精翻重构更注重地道语序并去翻译腔；也支持完全自定义", func() {
+			labels := make([]string, len(rfPromptPresetChoices))
+			cur := rfPromptPresetChoices[0].label
+			for i, ch := range rfPromptPresetChoices {
+				labels[i] = ch.label
+				if ch.value == cfg.PromptPreset {
+					cur = ch.label
+				}
+			}
+			s.seg("rf-prompt-preset", "提示词预设选择", cur, labels, func(v string) {
+				for _, ch := range rfPromptPresetChoices {
+					if ch.label == v {
+						a.rf.cfg.PromptPreset = ch.value
+						if ch.value == readfrog.PromptCustom && !a.rf.customDraftInit {
+							a.rf.customSysDraft = cfg.CustomSystemPrompt
+							a.rf.customUserDraft = cfg.CustomUserPrompt
+							a.rf.customDraftInit = true
+						}
+						a.rfTouchConfig()
+						break
+					}
+				}
+			})
+		})
+		if cfg.PromptPreset == readfrog.PromptCustom || s.searching() {
+			if !a.rf.customDraftInit {
+				a.rf.customSysDraft = cfg.CustomSystemPrompt
+				a.rf.customUserDraft = cfg.CustomUserPrompt
+				a.rf.customDraftInit = true
+			}
+			s.row("自定义系统提示词", "支持 {{targetLanguage}} 变量，留空则沿用 Read Frog 默认规则", func() {
+				ui.Row(c.Key("rf-cp-sys-wrap")).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.TextInput(c.Key("rf-cp-sys"), &a.rf.customSysDraft).Bind(&a.rf.customSysBox).Width(200).Height(28).
+						Placeholder(tl("输入系统规则提示词…")).FontSize(12).Label(tl("自定义系统提示词"))
+					if ui.Button(c.Key("rf-cp-sys-apply"), tl("保存")).Clicked() {
+						a.rf.cfg.CustomSystemPrompt = a.rf.customSysDraft
+						a.rfTouchConfig()
+						a.toast = "已保存自定义提示词"
+					}
+				})
+			})
+			s.row("自定义用户提示词", "支持 {{targetLanguage}}、{{webTitle}}、{{videoSummary}}、{{input}} 变量", func() {
+				ui.Row(c.Key("rf-cp-usr-wrap")).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.TextInput(c.Key("rf-cp-usr"), &a.rf.customUserDraft).Bind(&a.rf.customUserBox).Width(200).Height(28).
+						Placeholder("Translate to {{targetLanguage}}:\n\n{{input}}").FontSize(12).Label(tl("自定义用户提示词"))
+					if ui.Button(c.Key("rf-cp-usr-apply"), tl("保存")).Clicked() {
+						a.rf.cfg.CustomUserPrompt = a.rf.customUserDraft
+						a.rfTouchConfig()
+						a.toast = "已保存自定义提示词"
+					}
+				})
+			})
+		}
+
+		s.row("字幕噪音过滤", "断句与翻译前自动清除 [Music]、(Applause) 与纯音符等非语音标签", func() {
+			on := cfg.IsFilterNoise()
+			if ui.Switch(c.Key("rf-filter-noise"), &on).Label(tl("字幕噪音过滤开关")).Changed() {
+				a.rf.cfg.FilterNoise = &on
 				a.rfTouchConfig()
 			}
 		})
@@ -369,7 +482,7 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				a.rfTouchConfig()
 			}
 		})
-		s.row("上下文感知翻译", "自动提炼视频摘要并结合视频标题作为提示词上下文，提升术语一致性", func() {
+		s.row("上下文感知翻译", "均匀采样全片字幕提炼摘要，结合视频标题注入上下文缓存，提升术语一致性", func() {
 			on := cfg.ContextAware
 			if ui.Switch(c.Key("rf-ctx-aware"), &on).Label(tl("上下文感知翻译开关")).Changed() {
 				a.rf.cfg.ContextAware = on
@@ -420,6 +533,123 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 					}
 				}
 			})
+		})
+	})
+
+	s.group("术语表（Glossary）", func() {
+		s.row("启用术语表", "在字幕翻译时强制应用专有名词固定译法或保留原文", func() {
+			on := cfg.GlossaryEnabled
+			if ui.Switch(c.Key("rf-gloss-en"), &on).Label(tl("启用术语表开关")).Changed() {
+				a.rf.cfg.GlossaryEnabled = on
+				a.rfTouchConfig()
+			}
+		})
+		if !s.searching() {
+			s.row("添加术语", "可指定目标译文，或勾选「保留原文」禁止模型翻译该词", func() {
+				ui.Column(c.Key("rf-gloss-add-col")).Gap(6).AlignItems(ui.End).Children(func() {
+					ui.Row(c.Key("rf-gloss-inputs")).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c.Key("rf-gloss-src"), &a.rf.glossarySrcDraft).Bind(&a.rf.glossarySrcBox).Width(110).Height(28).
+							Placeholder(tl("原文词条")).FontSize(12).Label(tl("术语原文"))
+						if !a.rf.glossaryKeepOrig {
+							ui.TextInput(c.Key("rf-gloss-tgt"), &a.rf.glossaryTgtDraft).Bind(&a.rf.glossaryTgtBox).Width(110).Height(28).
+								Placeholder(tl("指定译文")).FontSize(12).Label(tl("术语译文"))
+						}
+					})
+					ui.Row(c.Key("rf-gloss-act")).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Switch(c.Key("rf-gloss-keep"), &a.rf.glossaryKeepOrig).Label(tl("保留原文开关"))
+						ui.Text(c, tl("保留原文")).FontSize(12).TextColor(pal.muted)
+						if ui.Button(c.Key("rf-gloss-add"), tl("添加")).Clicked() {
+							a.rfAddGlossaryTerm()
+						}
+					})
+				})
+			})
+			for idx, term := range cfg.Glossary {
+				idx := idx
+				term := term
+				rhs := term.Target
+				if term.KeepOriginal {
+					rhs = tl("保留原文")
+				}
+				s.row(term.Source, rhs, func() {
+					if ui.Button(c.Key(fmt.Sprintf("rf-gloss-del-%d", idx)), tl("删除")).Clicked() {
+						a.rfRemoveGlossaryTerm(idx)
+					}
+				})
+			}
+		}
+	})
+
+	s.group("性能、调度与缓存", func() {
+		s.row("前瞻预加载窗口", "按当前播放位置与倍速优先翻译即将播放的字幕，跳转进度条时自动优先翻译目标位置", func() {
+			labels := make([]string, len(rfLookAheadChoices))
+			cur := rfLookAheadChoices[1].label
+			for i, ch := range rfLookAheadChoices {
+				labels[i] = ch.label
+				if ch.sec == cfg.LookAheadSec {
+					cur = ch.label
+				}
+			}
+			s.seg("rf-lookahead", "前瞻预加载窗口选择", cur, labels, func(v string) {
+				for _, ch := range rfLookAheadChoices {
+					if ch.label == v {
+						a.rf.cfg.LookAheadSec = ch.sec
+						a.rfTouchConfig()
+						break
+					}
+				}
+			})
+		})
+		s.row("并发翻译数", "同时并发请求的批次数，提升长视频出字幕速度（建议 2 - 4）", func() {
+			opts := []string{"1", "2", "3", "4", "6", "8", "10", "12"}
+			cur := fmt.Sprintf("%d", cfg.Concurrency)
+			if trSelect(c.Key("rf-concurrency"), &cur, opts).Width(90).Label(tl("并发翻译数选择")).Changed() {
+				var n int
+				if _, err := fmt.Sscanf(cur, "%d", &n); err == nil && n > 0 {
+					a.rf.cfg.Concurrency = n
+					a.rfTouchConfig()
+				}
+			}
+		})
+		s.row("请求速率限制", "每秒允许发起的最大翻译请求数（建议 10 - 20）", func() {
+			opts := []string{"6", "10", "15", "20", "30"}
+			cur := fmt.Sprintf("%d", cfg.RequestRate)
+			if trSelect(c.Key("rf-req-rate"), &cur, opts).Width(90).Label(tl("请求速率限制选择")).Changed() {
+				var n int
+				if _, err := fmt.Sscanf(cur, "%d", &n); err == nil && n > 0 {
+					a.rf.cfg.RequestRate = n
+					a.rfTouchConfig()
+				}
+			}
+		})
+		s.row("单批请求超时", "单个字幕批次翻译请求的最大等待时间", func() {
+			labels := make([]string, len(rfTimeoutChoices))
+			cur := rfTimeoutChoices[1].label
+			for i, ch := range rfTimeoutChoices {
+				labels[i] = ch.label
+				if ch.sec == cfg.RequestTimeoutSec {
+					cur = ch.label
+				}
+			}
+			s.seg("rf-req-timeout", "单批请求超时选择", cur, labels, func(v string) {
+				for _, ch := range rfTimeoutChoices {
+					if ch.label == v {
+						a.rf.cfg.RequestTimeoutSec = ch.sec
+						a.rfTouchConfig()
+						break
+					}
+				}
+			})
+		})
+		cnt, bytes := readfrog.CacheStats(a.rfProfileDir())
+		cacheDesc := fmt.Sprintf("已缓存 %d 条结果（%s），重看同视频自动秒开", cnt, rfFormatBytes(bytes))
+		s.row("本地磁盘缓存", cacheDesc, func() {
+			b := ui.Button(c.Key("rf-cache-clear"), tl("清空缓存"))
+			if cnt == 0 {
+				b.Disabled(true)
+			} else if b.Clicked() {
+				a.rfClearDiskCache()
+			}
 		})
 	})
 
@@ -622,6 +852,251 @@ func (a *app) readFrogSettingsBody(s *settingsUI) {
 				a.rf.fontDraft = ""
 				a.rf.cfg.Style = defStyle
 				a.rfTouchConfig()
+			}
+		})
+	})
+}
+
+func (a *app) rfHostedModelRows(c *ui.Context, row func(string, string, func())) {
+	type rfModelOpt struct {
+		id        string
+		tier      string
+		label     string
+		reasoning *readfrog.ReasoningCapability
+	}
+	opts := []rfModelOpt{{id: "", label: "账号默认模型"}}
+	if a.rf.hosted != nil {
+		for _, m := range a.rf.hosted.Models {
+			if !m.Available {
+				continue
+			}
+			lbl := m.Name
+			if m.Tier == "advance" {
+				lbl = fmt.Sprintf("%s (高级)", m.Name)
+			}
+			opts = append(opts, rfModelOpt{
+				id:        m.ID,
+				tier:      m.Tier,
+				label:     lbl,
+				reasoning: m.Reasoning,
+			})
+		}
+	}
+	if len(opts) == 1 && a.rf.session.SelectedModel != "" {
+		opts = append(opts, rfModelOpt{id: a.rf.session.SelectedModel, label: a.rf.session.SelectedModel})
+	}
+	labels := make([]string, len(opts))
+	curOpt := opts[0]
+	for i, o := range opts {
+		labels[i] = o.label
+		if o.id == a.rf.session.SelectedModel {
+			curOpt = o
+		}
+	}
+	curLabel := curOpt.label
+	row("托管模型", "选择用于字幕翻译与智能断句的 Read Frog 托管模型", func() {
+		if trSelect(c.Key("rf-model"), &curLabel, labels).Width(190).Label(tl("Read Frog 托管模型")).Changed() {
+			for _, o := range opts {
+				if o.label == curLabel {
+					a.rf.session.SelectedModel = o.id
+					a.rf.session.ModelTier = o.tier
+					_ = readfrog.SaveSession(a.rfProfileDir(), a.rf.session)
+					a.rfSyncAISubFields()
+					break
+				}
+			}
+		}
+	})
+
+	type rfReasonOpt struct {
+		effort string
+		label  string
+	}
+	reasonOpts := []rfReasonOpt{{effort: "", label: "跟随模型默认"}}
+	var rawLevels []string
+	defLevel := ""
+	if curOpt.reasoning != nil && len(curOpt.reasoning.Levels) > 0 {
+		rawLevels = curOpt.reasoning.Levels
+		defLevel = strings.TrimSpace(curOpt.reasoning.Default)
+	} else {
+		for _, e := range readfrog.ValidThinkingEfforts {
+			if e != "" {
+				rawLevels = append(rawLevels, e)
+			}
+		}
+	}
+	for _, lv := range rawLevels {
+		lv = strings.TrimSpace(lv)
+		if lv == "" {
+			continue
+		}
+		lbl := rfThinkingChoiceLabel(lv)
+		if defLevel != "" && lv == defLevel {
+			lbl = fmt.Sprintf("%s (默认)", lbl)
+		}
+		reasonOpts = append(reasonOpts, rfReasonOpt{effort: lv, label: lbl})
+	}
+	reasonLabels := make([]string, len(reasonOpts))
+	curReason := a.rfSelectedReasoning(curOpt.id)
+	curReasonLabel := reasonOpts[0].label
+	for i, ro := range reasonOpts {
+		reasonLabels[i] = ro.label
+		if ro.effort == curReason {
+			curReasonLabel = ro.label
+		}
+	}
+	row("思考程度", "调节模型推理深度，按所选模型独立保存设置", func() {
+		if len(rawLevels) <= 1 && curOpt.reasoning != nil {
+			ui.Text(c, tl("当前模型不支持调节")).FontSize(12).TextColor(pal.muted).SingleLine()
+			return
+		}
+		if trSelect(c.Key("rf-reasoning"), &curReasonLabel, reasonLabels).Width(170).Label(tl("思考程度选择")).Changed() {
+			for _, ro := range reasonOpts {
+				if ro.label == curReasonLabel {
+					a.rfSetModelReasoning(curOpt.id, ro.effort)
+					break
+				}
+			}
+		}
+	})
+}
+
+func (a *app) rfCustomProvidersSummary() string {
+	n := len(a.rf.providers)
+	if n == 0 {
+		return "尚未添加自定义 API；支持 OpenAI 兼容、Anthropic 与 Google Gemini"
+	}
+	return fmt.Sprintf("已配置 %d 个自定义 API（仅保存在本机，可与账号额度自由切换）", n)
+}
+
+func (a *app) rfCustomProviderForm(c *ui.Context, row func(string, string, func())) {
+	textField := func(key string, box *ui.Handle, val *string, placeholder, label string, secret bool, show *bool) {
+		ui.Row(c.Key(key+"-wrap")).Width(220).Height(32).PaddingX(10).Gap(6).Radius(8).AlignItems(ui.Center).
+			Background(pal.searchTint).Border(1, onOff(c.Focused(*box), pal.focusBorder, pal.searchBorder)).Children(func() {
+			in := ui.TextInputBase(c.Key(key), val).Bind(box).Grow(1).Placeholder(tl(placeholder)).FontSize(12.5).Label(tl(label))
+			if secret && (show == nil || !*show) {
+				in.Password()
+			}
+			if secret && show != nil {
+				toggleLabel := onOff(*show, "隐藏", "显示")
+				b := ui.ButtonBase(c.Key(key + "-vis")).Height(22).PaddingX(6).Radius(5).Center().FocusRing(false).Label(tl(label + toggleLabel))
+				if b.Hovered() || b.FocusVisible() {
+					b.Background(pal.hover)
+				}
+				b.Children(func() {
+					ui.Text(c, tl(toggleLabel)).FontSize(11.5).TextColor(pal.muted).SingleLine()
+				})
+				if b.Clicked() {
+					*show = !*show
+				}
+			}
+		})
+	}
+
+	row("常用预设", "一键填入接口地址与推荐模型（API Key 仅保存在本机）", func() {
+		ui.Row(c.Key("rf-prov-presets")).Wrap().Gap(6).Justify(ui.End).MaxWidth(280).Children(func() {
+			for _, p := range readfrog.BuiltinProviderPresets {
+				p := p
+				active := strings.EqualFold(strings.TrimRight(strings.TrimSpace(a.rf.provURLDraft), "/"), p.BaseURL)
+				b := ui.ButtonBase(c.Key("rf-prov-pre-"+p.Name)).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).
+					Label(rawStr(p.Name)).Border(1, onOff(active, pal.accent, pal.hairline))
+				b.Background(onOff(active, pal.accent.Alpha(0.14), onOff(b.Hovered() || b.FocusVisible(), pal.press, pal.pillBg)))
+				b.Children(func() {
+					ui.Text(c, rawStr(p.Name)).FontSize(11.5).FontWeight(onOff(active, 600, 400)).TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
+				})
+				if b.Clicked() {
+					a.rfApplyProviderPreset(p)
+				}
+			}
+		})
+	})
+	row("配置名称", "用于在引擎列表中识别该 API", func() {
+		textField("rf-prov-name", &a.rf.provNameBox, &a.rf.provNameDraft, "例如 DeepSeek 官方", "自定义 API 名称", false, nil)
+	})
+	row("接口协议", "选择该 API 使用的请求协议", func() {
+		labels := make([]string, len(rfProtocolChoices))
+		cur := rfProtocolLabel(a.rf.provProtoDraft)
+		for i, ch := range rfProtocolChoices {
+			labels[i] = ch.label
+		}
+		if trSelect(c.Key("rf-prov-proto"), &cur, labels).Width(170).Label(tl("自定义 API 协议选择")).Changed() {
+			for _, ch := range rfProtocolChoices {
+				if ch.label == cur {
+					a.rf.provProtoDraft = ch.value
+					break
+				}
+			}
+		}
+	})
+	row("接口地址", "如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1", func() {
+		textField("rf-prov-url", &a.rf.provURLBox, &a.rf.provURLDraft, "https://api.openai.com/v1", "自定义 API 接口地址", false, nil)
+	})
+	row("API Key", "仅保存在本机 readfrog-providers.json；本机 Ollama 可留空", func() {
+		textField("rf-prov-key", &a.rf.provKeyBox, &a.rf.provKeyDraft, "sk-...", "自定义 API Key", true, &a.rf.provShowKey)
+	})
+	row("模型名称", "如 gpt-4o-mini、deepseek-chat、gemini-2.5-flash", func() {
+		textField("rf-prov-model", &a.rf.provModelBox, &a.rf.provModelDraft, "gpt-4o-mini", "自定义 API 模型名称", false, nil)
+	})
+	row("思考程度", "部分推理模型支持调节 reasoning_effort / thinking", func() {
+		opts := make([]string, 0, len(readfrog.ValidThinkingEfforts))
+		cur := rfThinkingChoiceLabel(a.rf.provReasonDraft)
+		for _, e := range readfrog.ValidThinkingEfforts {
+			opts = append(opts, rfThinkingChoiceLabel(e))
+		}
+		if trSelect(c.Key("rf-prov-reason"), &cur, opts).Width(170).Label(tl("自定义 API 思考程度选择")).Changed() {
+			for _, e := range readfrog.ValidThinkingEfforts {
+				if rfThinkingChoiceLabel(e) == cur {
+					a.rf.provReasonDraft = e
+					break
+				}
+			}
+		}
+	})
+
+	testNote := "点击验证自定义 API 接口连通性与模型响应"
+	if a.rf.provTestMsg != "" {
+		if a.rf.provTesting {
+			testNote = a.rf.provTestMsg
+		} else if a.rf.provTestOK {
+			testNote = tl("可用：") + a.rf.provTestMsg
+		} else {
+			testNote = tl("失败：") + a.rf.provTestMsg
+		}
+	}
+	row("保存与测试", testNote, func() {
+		ui.Row(c.Key("rf-prov-save-row")).Wrap().Gap(6).Justify(ui.End).Children(func() {
+			tb := ui.Button(c.Key("rf-prov-test-btn"), tl(onOff(a.rf.provTesting, "测试中…", "测试连接")))
+			if a.rf.provTesting {
+				tb.Disabled(true)
+			} else if tb.Clicked() {
+				a.rfTestCustomProviderDraft()
+			}
+			if ui.Button(c.Key("rf-prov-save-use"), tl("保存并启用")).Clicked() {
+				a.rfSaveCustomProvider(true)
+			}
+			if ui.Button(c.Key("rf-prov-save"), tl("仅保存")).Clicked() {
+				a.rfSaveCustomProvider(false)
+			}
+		})
+	})
+}
+
+func (a *app) rfPlatformModeRow(s *settingsUI, title, note, key, curVal string, onPick func(string)) {
+	s.row(title, note, func() {
+		labels := make([]string, len(rfPlatformModeChoices))
+		cur := rfPlatformModeChoices[1].label
+		for i, ch := range rfPlatformModeChoices {
+			labels[i] = ch.label
+			if ch.value == curVal {
+				cur = ch.label
+			}
+		}
+		s.seg(key, title, cur, labels, func(v string) {
+			for _, ch := range rfPlatformModeChoices {
+				if ch.label == v {
+					onPick(ch.value)
+					break
+				}
 			}
 		})
 	})

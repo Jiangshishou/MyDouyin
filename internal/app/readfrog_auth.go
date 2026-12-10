@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -18,10 +19,11 @@ import (
 )
 
 type readFrogState struct {
-	session readfrog.SessionData
-	account *readfrog.AccountInfo
-	hosted  *readfrog.HostedStatus
-	usage   *readfrog.TranscriptUsage
+	session   readfrog.SessionData
+	account   *readfrog.AccountInfo
+	hosted    *readfrog.HostedStatus
+	usage     *readfrog.TranscriptUsage
+	providers []readfrog.CustomProvider
 
 	cfg           readfrog.SubtitleConfig
 	cfgReady      bool
@@ -42,8 +44,77 @@ type readFrogState struct {
 	wv         *mygo.WebView
 	pollGen    int
 
+	// Custom API provider form state
+	provFormOpen    bool
+	provEditID      string
+	provNameDraft   string
+	provProtoDraft  string
+	provURLDraft    string
+	provKeyDraft    string
+	provModelDraft  string
+	provReasonDraft string
+	provNameBox     ui.Handle
+	provURLBox      ui.Handle
+	provKeyBox      ui.Handle
+	provModelBox    ui.Handle
+	provShowKey     bool
+	provTesting     bool
+	provTestGen     int
+	provTestOK      bool
+	provTestMsg     string
+
+	// Glossary & custom prompt editor state
+	glossarySrcDraft string
+	glossaryTgtDraft string
+	glossaryKeepOrig bool
+	glossarySrcBox   ui.Handle
+	glossaryTgtBox   ui.Handle
+	customSysDraft   string
+	customUserDraft  string
+	customSysBox     ui.Handle
+	customUserBox    ui.Handle
+	customDraftInit  bool
+
+	// AI Video Summary dialog state
+	summaryOpen       bool
+	summaryLoading    bool
+	summaryGen        int
+	summaryTitle      string
+	summaryText       string
+	summaryErr        string
+	summaryKey        string
+	summaryPlatform   string
+	summaryTargetLang string
+	summaryCues       []readfrog.RawCue
+	summaryCancel     context.CancelFunc
+
+	// Layered subtitle popover state
+	popPage    int
+	popOpenKey string
+
+	// Shared HTTP client cache
+	httpMu     sync.Mutex
+	httpClient *http.Client
+	httpProxy  string
+
 	ytCache   map[string][]rfYTSubtitleCache
 	biliCache map[string][]rfBiliSubtitleCache
+}
+
+const (
+	rfPopMain     = 0
+	rfPopDownload = 1
+	rfPopSettings = 2
+	rfPopStyle    = 3
+	rfPopTracks   = 4
+)
+
+func (a *app) rfResetPopover(key string) {
+	if a == nil {
+		return
+	}
+	a.rf.popPage = rfPopMain
+	a.rf.popOpenKey = key
 }
 
 func (a *app) rfProfileDir() string {
@@ -54,33 +125,88 @@ func (a *app) rfProfileDir() string {
 }
 
 func (a *app) rfHTTPClient() *http.Client {
-	proxyStr := strings.TrimSpace(a.proxyURL)
+	proxyStr := ""
+	if a != nil {
+		proxyStr = strings.TrimSpace(a.proxyURL)
+		a.rf.httpMu.Lock()
+		if a.rf.httpClient != nil && a.rf.httpProxy == proxyStr {
+			cl := a.rf.httpClient
+			a.rf.httpMu.Unlock()
+			return cl
+		}
+		a.rf.httpMu.Unlock()
+	}
+
 	var resolver netproxy.Resolver
 	if proxyStr != "" {
 		_ = resolver.Set(proxyStr)
 	}
-	return &http.Client{
-		Transport: netproxy.NewTransport(func(req *http.Request) (*url.URL, error) {
-			if proxyStr != "" {
-				if u, err := resolver.Proxy(req); err == nil && u != nil {
-					return u, nil
-				}
+	tr := netproxy.NewTransport(func(req *http.Request) (*url.URL, error) {
+		if proxyStr != "" {
+			if u, err := resolver.Proxy(req); err == nil && u != nil {
+				return u, nil
 			}
-			return (*netproxy.Resolver)(nil).Proxy(req)
-		}),
-		Timeout: 90 * time.Second,
+		}
+		return (*netproxy.Resolver)(nil).Proxy(req)
+	})
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.MaxConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
+
+	cl := &http.Client{
+		Transport: tr,
+		Timeout:   90 * time.Second,
 	}
+	if a == nil {
+		return cl
+	}
+	a.rf.httpMu.Lock()
+	if a.rf.httpClient != nil && a.rf.httpProxy == proxyStr {
+		existing := a.rf.httpClient
+		a.rf.httpMu.Unlock()
+		return existing
+	}
+	a.rf.httpClient = cl
+	a.rf.httpProxy = proxyStr
+	a.rf.httpMu.Unlock()
+	return cl
 }
 
 func (a *app) rfClient() *readfrog.Client {
 	return readfrog.NewClient("", a.rf.session.SessionToken, a.rfHTTPClient())
 }
 
+func isZeroRFConfig(cfg readfrog.SubtitleConfig) bool {
+	return cfg.PluginEnabled == nil &&
+		cfg.FilterNoise == nil &&
+		strings.TrimSpace(cfg.ActiveProviderID) == "" &&
+		!cfg.AutoTranslate &&
+		!cfg.CloudTranscribe &&
+		!cfg.AISegmentation &&
+		!cfg.ContextAware &&
+		strings.TrimSpace(cfg.TargetLang) == "" &&
+		strings.TrimSpace(cfg.PromptPreset) == "" &&
+		strings.TrimSpace(cfg.CustomSystemPrompt) == "" &&
+		strings.TrimSpace(cfg.CustomUserPrompt) == "" &&
+		!cfg.GlossaryEnabled &&
+		len(cfg.Glossary) == 0 &&
+		cfg.Platforms == (readfrog.PlatformModes{}) &&
+		cfg.BatchMaxItems == 0 &&
+		cfg.BatchMaxChars == 0 &&
+		cfg.Concurrency == 0 &&
+		cfg.RequestRate == 0 &&
+		cfg.RequestTimeoutSec == 0 &&
+		cfg.LookAheadSec == 0 &&
+		cfg.Style == (readfrog.SubtitleStyle{})
+}
+
 func (a *app) rfEnsureConfig() {
 	if a.rf.cfgReady {
 		return
 	}
-	if a.rf.cfg == (readfrog.SubtitleConfig{}) {
+	if isZeroRFConfig(a.rf.cfg) {
 		a.rf.cfg = readfrog.DefaultSubtitleConfig()
 	} else {
 		a.rf.cfg = a.rf.cfg.Normalized()
@@ -107,6 +233,12 @@ func (a *app) rfEnableDefaultsOnLogin() {
 	a.rf.cfg.AutoTranslate = true
 	a.rf.cfg.AISegmentation = true
 	a.rf.cfg.ContextAware = true
+	a.rf.cfg.Platforms = readfrog.PlatformModes{
+		YouTube:  readfrog.PlatformAuto,
+		Bilibili: readfrog.PlatformAuto,
+		TikTok:   readfrog.PlatformAuto,
+	}
+	a.rf.cfg = a.rf.cfg.Normalized()
 	a.rf.cfgCustomized = true
 }
 
@@ -114,16 +246,71 @@ func (a *app) rfLoggedIn() bool {
 	return strings.TrimSpace(a.rf.session.SessionToken) != ""
 }
 
+func (a *app) rfPluginEnabled() bool {
+	return a.rfConfig().IsPluginEnabled()
+}
+
+func (a *app) setRFPluginEnabled(on bool) {
+	a.rfEnsureConfig()
+	val := on
+	a.rf.cfg.PluginEnabled = &val
+	a.rfTouchConfig()
+	if !on {
+		a.rfStopAllPlayerSessions()
+		a.rfCloseSummaryDialog()
+		if a.aiSub.cfg.TranslateMode == aisub.TranslateReadFrog {
+			a.aiSub.cfg.TranslateMode = aisub.TranslateFree
+		}
+		if a.settingsPage == settingsReadFrog {
+			a.settingsPage = settingsPlugins
+		}
+		a.toast = "已停用 Read Frog（陪读蛙），恢复 MyDouyin 原生翻译"
+		return
+	}
+	a.toast = "已启用 Read Frog（陪读蛙）"
+}
+
+func (a *app) rfActiveCustomProvider() *readfrog.CustomProvider {
+	if a == nil {
+		return nil
+	}
+	id := strings.TrimSpace(a.rfConfig().ActiveProviderID)
+	if id == "" || id == readfrog.ProviderHostedID {
+		return nil
+	}
+	for i := range a.rf.providers {
+		if a.rf.providers[i].ID == id {
+			cp := a.rf.providers[i].Normalized()
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (a *app) rfHasTranslationEngine() bool {
+	if !a.rfPluginEnabled() {
+		return false
+	}
+	return a.rfLoggedIn() || a.rfActiveCustomProvider() != nil
+}
+
+func (a *app) rfPluginActiveFor(platform string) bool {
+	if !a.rfHasTranslationEngine() {
+		return false
+	}
+	return a.rfConfig().PlatformMode(platform) != readfrog.PlatformOff
+}
+
 func (a *app) rfAutoTranslateEnabled() bool {
-	return a.rfLoggedIn() && a.rfConfig().AutoTranslate
+	return a.rfHasTranslationEngine() && a.rfConfig().AutoTranslate
 }
 
 func (a *app) rfCanUseHostedTranslate() bool {
-	return a.rfAutoTranslateEnabled()
+	return a.rfHasTranslationEngine()
 }
 
 func (a *app) rfCanUseCloudTranscribe() bool {
-	return a.rfLoggedIn() && a.rfConfig().CloudTranscribe
+	return a.rfPluginEnabled() && a.rfLoggedIn() && a.rfConfig().CloudTranscribe
 }
 
 func (a *app) rfTargetLang() string {
@@ -174,6 +361,12 @@ func (a *app) rfSetModelReasoning(modelID, effort string) {
 }
 
 func (a *app) rfStreamOptions() readfrog.StreamOptions {
+	if cp := a.rfActiveCustomProvider(); cp != nil {
+		return readfrog.StreamOptions{
+			Model:     cp.Model,
+			Reasoning: cp.Reasoning,
+		}
+	}
 	m, modelID := a.rfSelectedModel()
 	tier := strings.TrimSpace(a.rf.session.ModelTier)
 	if m != nil && strings.TrimSpace(m.Tier) != "" {
@@ -184,6 +377,222 @@ func (a *app) rfStreamOptions() readfrog.StreamOptions {
 		ModelTier: tier,
 		Reasoning: a.rfSelectedReasoning(modelID),
 	}
+}
+
+func (a *app) rfEngineIdentity() (engineID, model, reasoning string) {
+	if cp := a.rfActiveCustomProvider(); cp != nil {
+		return cp.ID, cp.Model, cp.Reasoning
+	}
+	opts := a.rfStreamOptions()
+	return "hosted", opts.Model, opts.Reasoning
+}
+
+func (a *app) rfSelectProvider(id string) {
+	a.rfEnsureConfig()
+	a.rf.cfg.ActiveProviderID = strings.TrimSpace(id)
+	a.rfTouchConfig()
+	a.rfSyncAISubFields()
+}
+
+func (a *app) rfBeginNewCustomProvider() {
+	a.rf.provFormOpen = true
+	a.rf.provEditID = ""
+	a.rf.provNameDraft = ""
+	a.rf.provProtoDraft = readfrog.ProtocolOpenAICompat
+	a.rf.provURLDraft = ""
+	a.rf.provKeyDraft = ""
+	a.rf.provModelDraft = ""
+	a.rf.provReasonDraft = ""
+	a.rf.provTestMsg = ""
+	a.rf.provTestOK = false
+}
+
+func (a *app) rfBeginEditCustomProvider(p readfrog.CustomProvider) {
+	norm := p.Normalized()
+	a.rf.provFormOpen = true
+	a.rf.provEditID = norm.ID
+	a.rf.provNameDraft = norm.Name
+	a.rf.provProtoDraft = norm.Protocol
+	a.rf.provURLDraft = norm.BaseURL
+	a.rf.provKeyDraft = norm.APIKey
+	a.rf.provModelDraft = norm.Model
+	a.rf.provReasonDraft = norm.Reasoning
+	a.rf.provTestMsg = ""
+	a.rf.provTestOK = false
+}
+
+func (a *app) rfApplyProviderPreset(p readfrog.ProviderPreset) {
+	a.rf.provFormOpen = true
+	if strings.TrimSpace(a.rf.provNameDraft) == "" {
+		a.rf.provNameDraft = p.Name
+	}
+	a.rf.provProtoDraft = p.Protocol
+	a.rf.provURLDraft = p.BaseURL
+	a.rf.provModelDraft = p.Model
+	a.rf.provTestMsg = ""
+	a.rf.provTestOK = false
+}
+
+func (a *app) rfDraftCustomProvider() readfrog.CustomProvider {
+	id := strings.TrimSpace(a.rf.provEditID)
+	if id == "" {
+		id = fmt.Sprintf("custom-%d", time.Now().UnixNano())
+	}
+	name := strings.TrimSpace(a.rf.provNameDraft)
+	if name == "" {
+		name = strings.TrimSpace(a.rf.provModelDraft)
+	}
+	return readfrog.CustomProvider{
+		ID:        id,
+		Name:      name,
+		Protocol:  a.rf.provProtoDraft,
+		BaseURL:   a.rf.provURLDraft,
+		APIKey:    a.rf.provKeyDraft,
+		Model:     a.rf.provModelDraft,
+		Reasoning: a.rf.provReasonDraft,
+	}.Normalized()
+}
+
+func (a *app) rfSaveCustomProvider(activate bool) bool {
+	p := a.rfDraftCustomProvider()
+	if p.BaseURL == "" {
+		a.toast = "请填写自定义 API 接口地址"
+		return false
+	}
+	if p.Model == "" {
+		a.toast = "请填写自定义 API 模型名称"
+		return false
+	}
+	updated := false
+	for i := range a.rf.providers {
+		if a.rf.providers[i].ID == p.ID {
+			a.rf.providers[i] = p
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		a.rf.providers = append(a.rf.providers, p)
+	}
+	if err := readfrog.SaveProviders(a.rfProfileDir(), a.rf.providers); err != nil {
+		a.toast = "保存自定义 API 失败：" + err.Error()
+		return false
+	}
+	if activate || (a.rfConfig().ActiveProviderID == "" && !a.rfLoggedIn()) {
+		a.rfSelectProvider(p.ID)
+	}
+	a.rf.provFormOpen = false
+	a.rf.provEditID = ""
+	a.toast = tl("已保存自定义 API：") + p.DisplayName()
+	return true
+}
+
+func (a *app) rfDeleteCustomProvider(id string) {
+	var next []readfrog.CustomProvider
+	for _, p := range a.rf.providers {
+		if p.ID != id {
+			next = append(next, p)
+		}
+	}
+	a.rf.providers = next
+	_ = readfrog.SaveProviders(a.rfProfileDir(), a.rf.providers)
+	if a.rfConfig().ActiveProviderID == id {
+		a.rfSelectProvider(readfrog.ProviderHostedID)
+	}
+	if a.rf.provEditID == id {
+		a.rf.provFormOpen = false
+		a.rf.provEditID = ""
+	}
+	a.toast = "已删除自定义 API"
+}
+
+func (a *app) rfTestCustomProviderDraft() {
+	if a.rf.provTesting {
+		return
+	}
+	p := a.rfDraftCustomProvider()
+	if p.BaseURL == "" || p.Model == "" {
+		a.rf.provTestOK = false
+		a.rf.provTestMsg = "请先填写接口地址和模型名称"
+		return
+	}
+	a.rf.provTesting = true
+	a.rf.provTestGen++
+	gen := a.rf.provTestGen
+	a.rf.provTestMsg = "正在测试连接…"
+	cl := readfrog.NewCustomClient(p, a.rfHTTPClient())
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		msg, err := cl.TestCustomProvider(ctx, p)
+		a.post(func() {
+			if a.rf.provTestGen != gen {
+				return
+			}
+			a.rf.provTesting = false
+			if err != nil {
+				a.rf.provTestOK = false
+				a.rf.provTestMsg = err.Error()
+				return
+			}
+			a.rf.provTestOK = true
+			a.rf.provTestMsg = msg
+		})
+	}()
+}
+
+func (a *app) rfAddGlossaryTerm() {
+	src := strings.TrimSpace(a.rf.glossarySrcDraft)
+	tgt := strings.TrimSpace(a.rf.glossaryTgtDraft)
+	if src == "" {
+		a.toast = "请输入术语原文"
+		return
+	}
+	if !a.rf.glossaryKeepOrig && tgt == "" {
+		a.toast = "请输入目标译文或勾选保留原文"
+		return
+	}
+	a.rfEnsureConfig()
+	term := readfrog.GlossaryTerm{
+		Source:       src,
+		Target:       tgt,
+		KeepOriginal: a.rf.glossaryKeepOrig,
+	}
+	replaced := false
+	for i := range a.rf.cfg.Glossary {
+		if strings.EqualFold(a.rf.cfg.Glossary[i].Source, src) {
+			a.rf.cfg.Glossary[i] = term
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		a.rf.cfg.Glossary = append(a.rf.cfg.Glossary, term)
+	}
+	a.rf.cfg.GlossaryEnabled = true
+	a.rfTouchConfig()
+	a.rf.glossarySrcDraft = ""
+	a.rf.glossaryTgtDraft = ""
+	a.rf.glossaryKeepOrig = false
+}
+
+func (a *app) rfRemoveGlossaryTerm(idx int) {
+	a.rfEnsureConfig()
+	if idx < 0 || idx >= len(a.rf.cfg.Glossary) {
+		return
+	}
+	a.rf.cfg.Glossary = append(a.rf.cfg.Glossary[:idx], a.rf.cfg.Glossary[idx+1:]...)
+	a.rfTouchConfig()
+}
+
+func (a *app) rfClearDiskCache() {
+	if err := readfrog.ClearCache(a.rfProfileDir()); err != nil {
+		a.toast = "清空缓存失败：" + err.Error()
+		return
+	}
+	rfResetInMemoryCaches(a)
+	a.toast = "已清空 Read Frog 本地字幕缓存"
 }
 
 func (a *app) rfSyncAISubFields() {
@@ -198,6 +607,9 @@ func (a *app) initReadFrog() {
 		return
 	}
 	a.rfEnsureConfig()
+	if provs, err := readfrog.LoadProviders(a.rfProfileDir()); err == nil {
+		a.rf.providers = provs
+	}
 	data, err := readfrog.LoadSession(a.rfProfileDir())
 	if err == nil {
 		a.rf.session = data
@@ -222,6 +634,8 @@ func (a *app) closeReadFrog() {
 	if a == nil {
 		return
 	}
+	a.rfStopAllPlayerSessions()
+	a.rfCloseSummaryDialog()
 	a.rfDestroyLoginWebView()
 	a.rf.loginOpen = false
 }

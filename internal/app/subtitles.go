@@ -98,7 +98,7 @@ func (a *app) ensureSubtitle(s *slot) {
 	}
 
 	targetLang := a.subtitleTranslateTarget()
-	if a.rfLoggedIn() {
+	if a.rfPluginActiveFor("tiktok") {
 		targetLang = a.rfTargetLang()
 	}
 
@@ -166,11 +166,10 @@ func (a *app) translateSubtitleCues(s *slot, trackURL string, cues []tiktok.Subt
 	if s.subTrack >= 0 && s.subTrack < len(s.v.Subtitles) {
 		trackLang = s.v.Subtitles[s.subTrack].Lang
 	}
-	if a.rfCanUseHostedTranslate() {
-		a.rfTranslateTTCues(s, trackURL, cues, trackLang, false)
-		return
-	}
-	if a.rfLoggedIn() {
+	if a.rfPluginActiveFor("tiktok") {
+		if a.rfConfig().PlatformMode("tiktok") == readfrog.PlatformAuto && a.rfCanUseHostedTranslate() {
+			a.rfTranslateTTCues(s, trackURL, cues, trackLang, false)
+		}
 		return
 	}
 	itemID := s.v.ID
@@ -207,8 +206,13 @@ func (a *app) ttTranslateCurrentWithReadFrog(s *slot) {
 	if s == nil {
 		return
 	}
-	if !a.rfLoggedIn() {
-		a.toast = "请先在设置中登录 Read Frog 账号"
+	if !a.rfPluginEnabled() {
+		a.toast = "请先在插件市场启用 Read Frog 插件"
+		a.openReadFrogSettings()
+		return
+	}
+	if !a.rfHasTranslationEngine() {
+		a.toast = "请先登录 Read Frog 或配置自定义 API"
 		a.openReadFrogSettings()
 		return
 	}
@@ -335,6 +339,9 @@ func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomIn
 	if !a.isTikTok() || a.subtitlesOff || a.clear || a.listen || s == nil || s.v.Live != nil {
 		return
 	}
+	if a.rfPluginActiveFor("tiktok") {
+		a.rfUpdateTTPlayhead(s, at)
+	}
 	orig := ttActiveSubtitleText(s.subRawCues, at)
 	trans := ""
 	if !a.subTranslateOff && len(s.subTransCues) > 0 {
@@ -432,7 +439,9 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 		active = true
 	}
 	var b ui.Element
-	if a.rfLoggedIn() {
+	rfActiveUI := a.rfPluginActiveFor("tiktok")
+	useLayered := a.rfShouldUseLayeredPopover("tiktok")
+	if rfActiveUI {
 		b = rfChip(c.Key("subtitle"), label, active)
 	} else {
 		b = chip(c.Key("subtitle"), label, active)
@@ -440,23 +449,70 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 	b.Label(tl("字幕：" + label))
 	if b.Clicked() {
 		a.subtitleOpen = !a.subtitleOpen
+		if a.subtitleOpen {
+			a.rfResetPopover("tt-sub")
+		}
 	}
 	key := a.slotAISubKey(s)
-	menuW := float32(184)
-	if a.rfLoggedIn() {
-		menuW = 210
-	}
-	barMenu(c, "subtitle-menu", b, &a.subtitleOpen, menuW, func() {
-		if a.rfLoggedIn() {
-			a.rfPlayerMenuItems(c, "tt-sub", hasTikTokSubs, false, false,
-				func() { a.subtitleOpen = false },
-				func() { a.ttTranslateCurrentWithReadFrog(s) },
-				nil)
+	if useLayered {
+		a.rfBarPopover(c, "subtitle-menu", b, &a.subtitleOpen, a.rfPopoverWidth(), func() {
+			var tracks []rfPopoverTrack
 			if hasTikTokSubs {
-				a.rfDisplayModeRow(c, "tt-sub-rf-mode")
+				tracks = make([]rfPopoverTrack, 0, len(s.v.Subtitles))
+				for i, tr := range s.v.Subtitles {
+					idx := i
+					track := tr
+					tracks = append(tracks, rfPopoverTrack{
+						label:  track.Label,
+						active: !a.aiSub.on && !a.subtitlesOff && idx == s.subTrack,
+						onPick: func() {
+							a.setAISubEnabled(false, key)
+							a.rfStopTTSession(s)
+							a.subtitlesOff = false
+							a.subtitleLang = track.Lang
+							s.subTrack = idx
+							s.subPicked = true
+							if s.subLoadedURL != track.URL {
+								s.subLoadedURL = ""
+								s.subRawCues = nil
+								s.subTransCues = nil
+								s.subTransFailed = false
+								a.ensureSubtitle(s)
+							}
+						},
+					})
+				}
 			}
-			ui.Box(c).FillWidth().Height(1).Margin(3, 0, 3, 0).Background(ui.RGBA(255, 255, 255, 0.12))
-		}
+			a.rfDrawPlayerPopover(c, rfPlayerPopoverOpts{
+				key:           "tt-sub",
+				platform:      "tiktok",
+				subtitlesOn:   !a.subtitlesOff && (a.aiSub.on || hasTikTokSubs),
+				canTranscribe: false,
+				hasCues:       hasTikTokSubs && len(s.subRawCues) > 0,
+				tracks:        tracks,
+				closeMenu:     func() { a.subtitleOpen = false },
+				onToggleSub: func(on bool) {
+					a.setAISubEnabled(false, key)
+					if !on {
+						a.rfStopTTSession(s)
+						a.subtitlesOff = true
+						return
+					}
+					a.subtitlesOff = false
+					if hasTikTokSubs {
+						a.ensureSubtitle(s)
+					}
+				},
+				onRetranslate: func() { a.ttTranslateCurrentWithReadFrog(s) },
+				onSummary:     func() { a.rfOpenVideoSummary("tiktok", s.v.ID, s.v.Desc, ttCuesToRaw(s.subRawCues)) },
+				onExportSRT: func(mode string) {
+					a.rfExportSRTMode(s.v.Desc, s.v.ID, ttCuesToSRT(s.subRawCues, s.subTransCues), mode)
+				},
+			})
+		})
+		return
+	}
+	barMenu(c, "subtitle-menu", b, &a.subtitleOpen, 184, func() {
 		offActive := !a.aiSub.on && (!hasTikTokSubs || a.subtitlesOff)
 		if choice(c, "关闭字幕", offActive).Clicked() {
 			a.subtitleOpen = false
@@ -467,16 +523,14 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 			}
 		}
 		if hasTikTokSubs {
-			if !a.rfLoggedIn() {
-				if choice(c, "自动译为中文", !a.aiSub.on && !a.subtitlesOff && !a.subTranslateOff).Clicked() {
-					a.subtitleOpen = false
-					a.setAISubEnabled(false, key)
-					a.subtitlesOff = false
-					a.subTranslateOff = !a.subTranslateOff
-					if !a.subTranslateOff {
-						s.subTransFailed = false
-						a.ensureSubtitle(s)
-					}
+			if choice(c, "自动译为中文", !a.aiSub.on && !a.subtitlesOff && !a.subTranslateOff).Clicked() {
+				a.subtitleOpen = false
+				a.setAISubEnabled(false, key)
+				a.subtitlesOff = false
+				a.subTranslateOff = !a.subTranslateOff
+				if !a.subTranslateOff {
+					s.subTransFailed = false
+					a.ensureSubtitle(s)
 				}
 			}
 			for i, tr := range s.v.Subtitles {

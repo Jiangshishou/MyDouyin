@@ -210,6 +210,21 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 	}
 
 	if s.searching() {
+		s.group("内置功能扩展", func() {
+			on := a.rfPluginEnabled()
+			s.row("Read Frog（陪读蛙）", "覆盖视频翻译入口，提供双语字幕、AI 智能断句、术语表、自定义 API 与视频总结；停用恢复原生翻译", func() {
+				ui.Row(c.Key("plg-rf-srch-act")).Gap(8).AlignItems(ui.Center).Children(func() {
+					if on {
+						if ui.Button(c.Key("plg-rf-srch-cfg"), tl("设置")).Clicked() {
+							a.openReadFrogSettings()
+						}
+					}
+					if ui.Switch(c.Key("plg-rf-srch-sw"), &on).Label(tl("启用 Read Frog 插件开关")).Changed() {
+						a.setRFPluginEnabled(on)
+					}
+				})
+			})
+		})
 		s.group("插件市场", func() {
 			s.row("自动静默更新", "后台检测到新版插件时自动下载并热更新，不打断正在播放的视频", func() {
 				if ui.Switch(c.Key("plg-auto-upd-srch"), &a.pluginAutoUpdate).Label(tl("自动静默更新开关")).Changed() && a.pluginAutoUpdate {
@@ -356,7 +371,43 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 		})
 	}
 
-	// 3. Market plugin cards
+	// 3. Built-in functional extensions (Read Frog / 陪读蛙)
+	ui.Text(c, tl("内置功能扩展")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
+	rfOn := a.rfPluginEnabled()
+	rfAccent := ui.Hex("#16A34A")
+	ui.Row(c.Key("plg-card-readfrog")).Padding(14, 16, 14, 14).Gap(14).Radius(12).AlignItems(ui.Center).
+		Background(pal.hover).Border(1, onOff(rfOn, rfAccent.Alpha(0.32), pal.hairline)).Children(func() {
+		ui.Box(c).Width(3).Height(38).Radius(2).Background(onOff(rfOn, rfAccent, pal.muted))
+		if readFrogLogo != nil {
+			ui.Image(c, readFrogLogo).Size(38, 38).Radius(10)
+		}
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
+				ui.Text(c, tl("Read Frog（陪读蛙）")).FontSize(14).FontWeight(650).TextColor(pal.strong).SingleLine()
+				marketPill(c, "内置扩展", rfAccent.Alpha(0.15), rfAccent)
+				if rfOn {
+					okCol := ui.Hex("#10B981")
+					marketPill(c, "已启用", okCol.Alpha(0.16), okCol)
+				} else {
+					marketPill(c, "已停用", pal.press, pal.muted)
+				}
+			})
+			ui.Text(c, tl("启用后覆盖播放器字幕翻译，提供账号额度 / 自定义 API、AI 智能断句、术语表与视频总结；停用后恢复 MyDouyin 原生翻译")).
+				FontSize(12).TextColor(pal.muted).MaxLines(2)
+		})
+		ui.Row(c.Key("plg-rf-actions")).Gap(8).AlignItems(ui.Center).Children(func() {
+			if rfOn {
+				if ui.Button(c.Key("plg-rf-settings"), tl("设置")).Clicked() {
+					a.openReadFrogSettings()
+				}
+			}
+			if ui.Switch(c.Key("plg-rf-toggle"), &rfOn).Label(tl("启用 Read Frog 插件开关")).Changed() {
+				a.setRFPluginEnabled(rfOn)
+			}
+		})
+	})
+
+	// 4. Market plugin cards
 	ui.Text(c, tl("插件列表")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
 	allItems := a.mergedMarketItems(installedMap)
 	var visible []plugin.MarketItem

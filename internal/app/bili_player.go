@@ -21,6 +21,7 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/hub"
 	"douyin/internal/media"
+	"douyin/internal/readfrog"
 )
 
 const (
@@ -296,6 +297,7 @@ type biliPlayer struct {
 	rfStatus  string
 	rfErr     string
 	rfCancel  context.CancelFunc
+	rfSched   *readfrog.SubtitleScheduler
 
 	// Authenticated video & author relations + fav folder modal
 	rel         bili.VideoRelation
@@ -465,6 +467,10 @@ func (bp *biliPlayer) releasePlayer() {
 	if bp.rfCancel != nil {
 		bp.rfCancel()
 		bp.rfCancel = nil
+	}
+	if bp.rfSched != nil {
+		bp.rfSched.Close()
+		bp.rfSched = nil
 	}
 	bp.loading = false
 	bp.loadGen++
@@ -929,6 +935,10 @@ func (a *app) biliPlayPart(idx int) {
 		bp.rfCancel()
 		bp.rfCancel = nil
 	}
+	if bp.rfSched != nil {
+		bp.rfSched.Close()
+		bp.rfSched = nil
+	}
 	bp.rfActive = false
 	bp.rfLoading = false
 	bp.rfStatus = ""
@@ -1025,6 +1035,10 @@ func (a *app) biliLoadStream(bp *biliPlayer, cid int64, resume time.Duration) {
 	if bp.rfCancel != nil {
 		bp.rfCancel()
 		bp.rfCancel = nil
+	}
+	if bp.rfSched != nil {
+		bp.rfSched.Close()
+		bp.rfSched = nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	bp.cancel = cancel
@@ -2164,6 +2178,9 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		subBottom := onOff(wantControls, float32(78), 28)
 		hasNative := !a.subtitlesOff && (bp.activeSubIdx >= 0 || bp.rfActive) && len(bp.subCues) > 0
 		if !a.syncAndDrawAISubtitle(c, "bili", bp.aiSubSource(), at, bp.paused, hasNative, subBottom, bounds.H) {
+			if hasNative {
+				a.rfUpdateBiliPlayhead(bp, at)
+			}
 			a.biliSubtitleOverlay(c, bp, at, wantControls, bounds.H)
 		}
 
@@ -2353,7 +2370,7 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 		biliBarNav: onOff(hasMulti, float32(70), 0), biliBarDrawer: onOff(a.theater, float32(61), 0),
 		biliBarChapters: onOff(hasChapters, chapterBarNeed(w), 0),
 		biliBarDanmaku:  36, biliBarQuality: 82,
-		biliBarSplit: 36, biliBarPip: 36, biliBarDownload: 36, biliBarStealth: 36, biliBarExt: 36, biliBarSpeed: 49, biliBarSubtitle: onOff(a.rfLoggedIn(), onOff(bp.rfActive, float32(96), float32(72)), float32(49)), biliBarDanmakuSet: 34, biliBarClear: 73,
+		biliBarSplit: 36, biliBarPip: 36, biliBarDownload: 36, biliBarStealth: 36, biliBarExt: 36, biliBarSpeed: 49, biliBarSubtitle: onOff(a.rfPluginActiveFor("bilibili"), onOff(bp.rfActive, float32(96), float32(72)), float32(49)), biliBarDanmakuSet: 34, biliBarClear: 73,
 		biliBarSponsor: onOff(strings.TrimSpace(a.sponsor.server) != "", float32(49), 0),
 		biliBarAccel:   onOff(bp.pb.DASH != nil, float32(49), 0),
 		biliBarRotate:  onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
