@@ -1,0 +1,87 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: github.repository != 'margbug01/MyDouyin'
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch and merge upstream/main
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/margbug01/MyDouyin.git
+          git fetch upstream main
+
+          ahead_count=$(git rev-list --count HEAD..upstream/main)
+          echo "ahead_count=$ahead_count" >> "$GITHUB_OUTPUT"
+          if [ "$ahead_count" -eq 0 ]; then
+            echo "status=up_to_date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git merge --no-edit upstream/main; then
+            git push origin main
+            echo "status=merged" >> "$GITHUB_OUTPUT"
+          else
+            conflicts=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+            {
+              echo "conflicts<<EOF"
+              echo "$conflicts"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report merge conflict issue
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync conflict"
+          body=$(cat <<EOF
+          自动合并上游 \`margbug01/MyDouyin\` (`main`) 时发生代码冲突，本次同步已安全中止（未强推）。
+
+          冲突文件：
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          请在本地仓库根目录运行以下脚本手动解决冲突并推送：
+          - Windows PowerShell: \`./scripts/sync-upstream.ps1\`
+          - Linux / macOS / Git Bash: \`./scripts/sync-upstream.sh\`
+          EOF
+          )
+          existing=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1 || true)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "${{ github.repository }}" --body "$body"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$title" --body "$body"
+          fi
