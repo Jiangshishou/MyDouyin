@@ -113,6 +113,7 @@ var (
 // Plugin Market seed bundles installed on demand via SeedMarketItems/BuiltinBundle.
 var preinstalledBuiltins = map[string]bool{
 	"dongpian": true,
+	"readfrog": true,
 }
 
 func loadBuiltinPlugins() ([]builtinBundle, error) {

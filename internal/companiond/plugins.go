@@ -58,6 +58,9 @@ func (s *Server) handleListPlugins(w http.ResponseWriter, _ *http.Request) {
 	var list []PluginView
 	if s.plugins != nil {
 		for _, m := range s.plugins.Manifests() {
+			if m.IsExtension() {
+				continue
+			}
 			list = append(list, toPluginView(m))
 		}
 	}

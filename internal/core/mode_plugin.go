@@ -1764,6 +1764,9 @@ func (c *Core) listPlugins(*http.Request) (any, error) {
 	var list []PluginInfo
 	if c.plugins != nil {
 		for _, m := range c.plugins.Manifests() {
+			if m.IsExtension() {
+				continue
+			}
 			list = append(list, toPluginInfo(m))
 		}
 	}

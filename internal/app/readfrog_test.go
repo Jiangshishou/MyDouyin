@@ -1787,6 +1787,7 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 	if !ok {
 		t.Fatal("BuiltinBundle(readfrog) missing")
 	}
+	updManifest := strings.Replace(string(bundle.ManifestJSON), `"version": "1.0.0"`, `"version": "1.0.1"`, 1)
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
 	for rel, content := range bundle.Files {
@@ -1802,7 +1803,7 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mw.Write(bundle.ManifestJSON); err != nil {
+	if _, err := mw.Write([]byte(updManifest)); err != nil {
 		t.Fatal(err)
 	}
 	if err := zw.Close(); err != nil {
@@ -1813,7 +1814,7 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 	wantSHA := hex.EncodeToString(sum[:])
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/readfrog-1.0.0.mdp" {
+		if r.URL.Path == "/readfrog-1.0.1.mdp" {
 			w.Header().Set("Content-Type", "application/zip")
 			_, _ = w.Write(mdpBytes)
 			return
@@ -1839,53 +1840,20 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 		}
 	})
 
-	// 1. Fresh install: Read Frog is NOT installed, NOT enabled, and hidden from sidebar.
-	if a.rfPluginInstalled() || a.rfPluginEnabled() {
-		t.Fatalf("expected Read Frog uninstalled initially, installed=%v enabled=%v", a.rfPluginInstalled(), a.rfPluginEnabled())
+	// 1. Fresh launch: Read Frog is preinstalled & enabled out-of-the-box and visible in sidebar.
+	if !a.rfPluginInstalled() || !a.rfPluginEnabled() {
+		t.Fatalf("expected Read Frog preinstalled & enabled initially, installed=%v enabled=%v", a.rfPluginInstalled(), a.rfPluginEnabled())
 	}
 
 	tt := newTester(a)
 	tt.SetSize(1080, 760)
 	a.openSettings(settingsPlugins)
 	tt.Frame()
-	if slices.Contains(tt.Texts(), "Read Frog") {
-		t.Fatalf("unexpected Read Frog sidebar tab before install: %q", tt.Texts())
-	}
-
-	// Point seed item's DownloadURL to our deterministic local httptest .mdp server.
-	a.ensurePluginMarketLoaded()
-	for i := range a.pluginMarketItems {
-		if a.pluginMarketItems[i].ID == "readfrog" {
-			a.pluginMarketItems[i].DownloadURL = srv.URL + "/readfrog-1.0.0.mdp"
-			a.pluginMarketItems[i].SHA256 = wantSHA
-		}
-	}
-
-	// 2. Filter to 功能扩展 and click 一键安装 -> downloads .mdp, verifies SHA-256, compiles on moejs, mounts live!
-	if err := tt.Click("功能扩展"); err != nil {
-		t.Fatalf("click 功能扩展 filter: %v; texts=%q", err, tt.Texts())
-	}
-	tt.Frame()
-	if !tt.HasText("陪读蛙") || !tt.HasText("一键安装") {
-		t.Fatalf("expected 陪读蛙 card with 一键安装, texts=%q", tt.Texts())
-	}
-	if err := tt.Click("一键安装"); err != nil {
-		t.Fatalf("click 一键安装 on 陪读蛙: %v", err)
-	}
-	waitPluginCond(t, a, tt, "readfrog installed from market .mdp", func() bool {
-		return a.rfPluginInstalled() && !a.pluginInstalling["readfrog"]
-	})
-	if !a.rfPluginEnabled() {
-		t.Fatal("expected rfPluginEnabled() true right after market install")
-	}
 	if !slices.Contains(tt.Texts(), "Read Frog") {
-		t.Fatalf("expected Read Frog sidebar tab after install: %q", tt.Texts())
-	}
-	if !tt.HasText("设置") || !tt.HasText("自检") || !tt.HasText("卸载") || tt.HasText("打开") {
-		t.Fatalf("expected extension buttons 设置/自检/卸载 without 打开, texts=%q", tt.Texts())
+		t.Fatalf("expected Read Frog sidebar tab on fresh launch: %q", tt.Texts())
 	}
 
-	// 3. Extension must stay isolated from top-bar media mode switcher and Hub sources.
+	// 2. Extension must stay isolated from top-bar media mode switcher and Hub sources.
 	for _, m := range a.modes.ordered() {
 		if m.isPlugin() && m.pluginID() == "readfrog" {
 			t.Fatalf("extension plugin readfrog leaked into modeLayout.ordered()")
@@ -1893,6 +1861,18 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 	}
 	if slices.Contains(a.allHubSources(), hub.Source("readfrog")) {
 		t.Fatalf("extension plugin readfrog leaked into allHubSources()")
+	}
+
+	// 3. Filter to 功能扩展: 陪读蛙 shows 已安装 with 设置 / 自检 / 卸载 (no 打开).
+	if err := tt.Click("功能扩展"); err != nil {
+		t.Fatalf("click 功能扩展 filter: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("陪读蛙") || !tt.HasText("已安装") {
+		t.Fatalf("expected preinstalled 陪读蛙 card, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("设置") || !tt.HasText("自检") || !tt.HasText("卸载") || tt.HasText("打开") {
+		t.Fatalf("expected extension buttons 设置/自检/卸载 without 打开, texts=%q", tt.Texts())
 	}
 
 	// 4. Verify ("自检") runs moejs extensionInfo/verifyExtension hooks cleanly.
@@ -1916,10 +1896,34 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 		t.Fatalf("expected settingsReadFrog after clicking 设置, got %v", a.settingsPage)
 	}
 
-	// 6. Uninstalling via Plugin Market cleanly stops Read Frog and reverts to native translation.
-	a.aiSub.cfg.TranslateMode = aisub.TranslateReadFrog
+	// 6. Hot-update in Plugin Market: point seed item to v1.0.1 .mdp -> click 更新 -> upgrades live!
 	a.openSettings(settingsPlugins)
 	tt.Frame()
+	a.ensurePluginMarketLoaded()
+	for i := range a.pluginMarketItems {
+		if a.pluginMarketItems[i].ID == "readfrog" {
+			a.pluginMarketItems[i].Version = "1.0.1"
+			a.pluginMarketItems[i].DownloadURL = srv.URL + "/readfrog-1.0.1.mdp"
+			a.pluginMarketItems[i].SHA256 = wantSHA
+		}
+	}
+	tt.Frame()
+	if !tt.HasText("有更新") || !tt.HasText("更新") {
+		t.Fatalf("expected 更新 badge/button for v1.0.1, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("更新"); err != nil {
+		t.Fatalf("click 更新 on readfrog: %v", err)
+	}
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		m, ok := a.ensurePluginRegistry().Manifest("readfrog")
+		return ok && m.Version == "1.0.1" && !a.pluginInstalling["readfrog"]
+	})
+	if !a.rfPluginEnabled() {
+		t.Fatal("expected rfPluginEnabled() true after hot-update")
+	}
+
+	// 7. Uninstalling via Plugin Market cleanly stops Read Frog and reverts to native translation.
+	a.aiSub.cfg.TranslateMode = aisub.TranslateReadFrog
 	if err := tt.Click("卸载"); err != nil {
 		t.Fatalf("click 卸载 on readfrog: %v", err)
 	}
@@ -1935,5 +1939,16 @@ func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
 	}
 	if !tt.HasText("一键安装") {
 		t.Fatalf("expected 一键安装 restored after uninstall: %q", tt.Texts())
+	}
+
+	// 8. Clicking 一键安装 re-installs v1.0.1 live from Plugin Market.
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatalf("click 一键安装 to reinstall readfrog: %v", err)
+	}
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		return a.rfPluginInstalled() && !a.pluginInstalling["readfrog"]
+	})
+	if !a.rfPluginEnabled() || !slices.Contains(tt.Texts(), "Read Frog") {
+		t.Fatalf("expected Read Frog active and visible in sidebar after reinstall, enabled=%v texts=%q", a.rfPluginEnabled(), tt.Texts())
 	}
 }

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestReadFrogExtensionSeedInstallVerifyAndMDP(t *testing.T) {
+func TestReadFrogExtensionPreinstalledHotUpdateAndUninstall(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	// 1. SeedMarketItems exposes readfrog as a non-official extension card.
@@ -32,30 +32,24 @@ func TestReadFrogExtensionSeedInstallVerifyAndMDP(t *testing.T) {
 		t.Fatalf("unexpected readfrog MarketItem icon/downloadUrl: iconLen=%d url=%q", len(found.IconPNG), found.DownloadURL)
 	}
 
-	// 2. readfrog is NOT pre-mounted automatically in a fresh Registry.
+	// 2. readfrog is preinstalled automatically in a fresh Registry.
+	pluginsDir := filepath.Join(t.TempDir(), "plugins")
+	profileDir := filepath.Join(t.TempDir(), "profile")
 	reg, err := NewRegistry(RegistryOptions{
-		PluginsDir: filepath.Join(t.TempDir(), "plugins"),
-		ProfileDir: filepath.Join(t.TempDir(), "profile"),
+		PluginsDir: pluginsDir,
+		ProfileDir: profileDir,
 	})
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	defer reg.Close()
-	if _, exists := reg.Manifest("readfrog"); exists {
-		t.Fatal("readfrog must not be preinstalled before market install")
-	}
 
-	// 3. BuiltinBundle("readfrog") installs, compiles on moejs, and passes extension Verify.
-	bundle, ok := BuiltinBundle("readfrog")
-	if !ok {
-		t.Fatal("BuiltinBundle(readfrog) returned false")
+	m, exists := reg.Manifest("readfrog")
+	if !exists {
+		t.Fatal("readfrog should be preinstalled automatically in fresh Registry")
 	}
-	m, err := reg.Install(bundle)
-	if err != nil {
-		t.Fatalf("Install(readfrog): %v", err)
-	}
-	if m.ID != "readfrog" || !m.IsExtension() || !m.MatchesAlias("陪读蛙") || m.Builtin {
-		t.Fatalf("unexpected installed readfrog manifest: %+v", m)
+	if m.ID != "readfrog" || !m.IsExtension() || !m.MatchesAlias("陪读蛙") || !m.Builtin {
+		t.Fatalf("unexpected preinstalled readfrog manifest: %+v", m)
 	}
 
 	inst, err := reg.Open("readfrog")
@@ -82,7 +76,12 @@ func TestReadFrogExtensionSeedInstallVerifyAndMDP(t *testing.T) {
 		t.Fatalf("Verify(readfrog) = %+v", rep)
 	}
 
-	// 4. .mdp zip archive round-trip via BundleFromZipBytes + Uninstall.
+	// 3. Hot-update via .mdp archive (v1.0.1) overrides preinstalled v1.0.0.
+	bundle, ok := BuiltinBundle("readfrog")
+	if !ok {
+		t.Fatal("BuiltinBundle(readfrog) returned false")
+	}
+	updatedManifest := strings.Replace(string(bundle.ManifestJSON), `"version": "1.0.0"`, `"version": "1.0.1"`, 1)
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for rel, data := range bundle.Files {
@@ -98,7 +97,7 @@ func TestReadFrogExtensionSeedInstallVerifyAndMDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mw.Write(bundle.ManifestJSON); err != nil {
+	if _, err := mw.Write([]byte(updatedManifest)); err != nil {
 		t.Fatal(err)
 	}
 	if err := zw.Close(); err != nil {
@@ -111,10 +110,38 @@ func TestReadFrogExtensionSeedInstallVerifyAndMDP(t *testing.T) {
 	if zipBundle.ID != "readfrog" {
 		t.Fatalf("zipBundle.ID = %q, want readfrog", zipBundle.ID)
 	}
+	updManifest, err := reg.Install(zipBundle)
+	if err != nil {
+		t.Fatalf("Install(readfrog 1.0.1): %v", err)
+	}
+	if updManifest.Version != "1.0.1" || updManifest.Builtin {
+		t.Fatalf("expected external v1.0.1 override, got %+v", updManifest)
+	}
+
+	// 4. Uninstall removes readfrog and persists across fresh Registry reload (.uninstalled.json).
 	if err := reg.Uninstall("readfrog"); err != nil {
 		t.Fatalf("Uninstall(readfrog): %v", err)
 	}
 	if _, exists := reg.Manifest("readfrog"); exists {
 		t.Fatal("readfrog still present after Uninstall")
+	}
+	reg2, err := NewRegistry(RegistryOptions{
+		PluginsDir: pluginsDir,
+		ProfileDir: profileDir,
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry after Uninstall: %v", err)
+	}
+	defer reg2.Close()
+	if _, exists := reg2.Manifest("readfrog"); exists {
+		t.Fatal("readfrog resurrected after Uninstall on reload")
+	}
+
+	// 5. Reinstalling clears uninstalled tombstone.
+	if _, err := reg2.Install(zipBundle); err != nil {
+		t.Fatalf("reinstall readfrog: %v", err)
+	}
+	if m2, exists := reg2.Manifest("readfrog"); !exists || m2.Version != "1.0.1" {
+		t.Fatalf("expected reinstalled v1.0.1 manifest, got exists=%v manifest=%+v", exists, m2)
 	}
 }
