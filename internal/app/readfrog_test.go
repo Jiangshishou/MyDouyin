@@ -1,7 +1,11 @@
 package app
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -20,11 +24,36 @@ import (
 	"douyin/internal/aisub"
 	"douyin/internal/bili"
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 	"douyin/internal/media"
+	"douyin/internal/plugin"
 	"douyin/internal/readfrog"
 	"douyin/internal/tiktok"
 	"douyin/internal/yt"
 )
+
+func installRFPluginForTest(t *testing.T, a *app) {
+	t.Helper()
+	if strings.TrimSpace(a.settingsFile) == "" {
+		a.settingsFile = filepath.Join(t.TempDir(), "Douyin", "settings.json")
+	}
+	reg := a.ensurePluginRegistry()
+	if reg == nil {
+		t.Fatal("ensurePluginRegistry returned nil")
+	}
+	if _, ok := reg.Manifest("readfrog"); !ok {
+		bundle, ok := plugin.BuiltinBundle("readfrog")
+		if !ok {
+			t.Fatal("BuiltinBundle(readfrog) missing")
+		}
+		if _, err := reg.Install(bundle); err != nil {
+			t.Fatalf("Install(readfrog): %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = reg.Close()
+	})
+}
 
 func setRFTestClient(t *testing.T, a *app, cl *readfrog.Client) {
 	t.Helper()
@@ -146,6 +175,7 @@ func TestReadFrogStandaloneSettingsTabNavigation(t *testing.T) {
 	t.Parallel()
 	sf := filepath.Join(t.TempDir(), "settings.json")
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, settingsFile: sf})
+	installRFPluginForTest(t, a)
 	a.initReadFrog()
 	tt := newTester(a)
 	tt.Frame()
@@ -198,6 +228,7 @@ func TestReadFrogPlayerIconOverrideAndMenu(t *testing.T) {
 	}
 	p := &page{title: "For You", list: []*slot{s}, done: true}
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	installRFPluginForTest(t, a)
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
 	tt := newTester(a)
@@ -364,6 +395,7 @@ func TestReadFrogOrdinaryTranslationPipelineAndIncrementalBatch(t *testing.T) {
 	}
 	p := &page{title: "For You", list: []*slot{s}, done: true}
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 32)})
+	installRFPluginForTest(t, a)
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
 	a.rf.session = readfrog.SessionData{
@@ -448,6 +480,7 @@ func TestReadFrogOrdinaryTranslationPipelineAndIncrementalBatch(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { ytApp.ytClose() })
+	installRFPluginForTest(t, ytApp)
 	ytTester := newTester(ytApp)
 	ytApp.rf.session = readfrog.SessionData{SessionToken: "tok_yt"}
 	ytApp.rf.cfg = a.rf.cfg
@@ -485,6 +518,7 @@ func TestReadFrogOrdinaryTranslationPipelineAndIncrementalBatch(t *testing.T) {
 		},
 	}
 	biliApp, biliTester, _ := newBiliTestApp(t, biliSvc)
+	installRFPluginForTest(t, biliApp)
 	biliApp.rf.session = readfrog.SessionData{SessionToken: "tok_bili"}
 	biliApp.rf.cfg = a.rf.cfg
 	biliApp.rfTouchConfig()
@@ -526,6 +560,7 @@ func TestReadFrogSubtitleStyleDisplayModes(t *testing.T) {
 	}
 	p := &page{title: "For You", list: []*slot{s}, done: true}
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8)})
+	installRFPluginForTest(t, a)
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
 	a.rf.session = readfrog.SessionData{SessionToken: "tok_style"}
@@ -597,6 +632,7 @@ func TestReadFrogLocalFontsWeightsAndQuotaDisplay(t *testing.T) {
 		settingsFile: sf,
 	})
 	a.loadSettings(sf)
+	installRFPluginForTest(t, a)
 	a.rf.session = readfrog.SessionData{
 		SessionToken: "tok_quota_ui",
 		Name:         "禍威獸",
@@ -693,11 +729,12 @@ func TestReadFrogPluginToggle(t *testing.T) {
 		settingsFile: sf,
 	})
 	a.loadSettings(sf)
+	installRFPluginForTest(t, a)
 	a.initReadFrog()
 	tt := newTester(a)
 	tt.Frame()
 
-	// 1. Enabled by default: settingsReadFrog sidebar tab & AI sub Read Frog mode are visible.
+	// 1. Enabled by default once installed: settingsReadFrog sidebar tab & AI sub Read Frog mode are visible.
 	a.openAISubSettings()
 	tt.Frame()
 	if !tt.HasText("Read Frog") {
@@ -716,13 +753,16 @@ func TestReadFrogPluginToggle(t *testing.T) {
 		t.Fatalf("expected TranslateReadFrog, got %q", a.aiSub.cfg.TranslateMode)
 	}
 
-	// 2. Disable via Plugins page switch: hides settingsReadFrog tab, reverts aiSub TranslateMode, hides option.
-	a.openSettings(settingsPlugins)
+	// 2. Disable via switch on Read Frog settings page: redirects to settingsPlugins, reverts TranslateMode, hides tab & option.
+	a.openReadFrogSettings()
 	tt.Frame()
 	tvClickScrolled(t, a, tt, "启用 Read Frog 插件开关")
 	tt.Frame()
 	if a.rfPluginEnabled() {
 		t.Fatal("expected Read Frog plugin disabled after toggling switch")
+	}
+	if a.settingsPage != settingsPlugins {
+		t.Fatalf("expected redirect from settingsReadFrog to settingsPlugins, got %v", a.settingsPage)
 	}
 	if a.aiSub.cfg.TranslateMode != aisub.TranslateFree {
 		t.Fatalf("expected TranslateMode reset to TranslateFree when plugin disabled, got %q", a.aiSub.cfg.TranslateMode)
@@ -738,19 +778,11 @@ func TestReadFrogPluginToggle(t *testing.T) {
 	if tt.HasText("Read Frog 账号翻译") {
 		t.Fatalf("unexpected Read Frog 账号翻译 option when plugin disabled: %q", tt.Texts())
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
-	// Disabling while on settingsReadFrog redirects back to settingsPlugins.
+	// 3. Re-enable: restores sidebar tab and AI sub option.
 	a.setRFPluginEnabled(true)
-	a.openReadFrogSettings()
-	tt.Frame()
-	a.setRFPluginEnabled(false)
-	tt.Frame()
-	if a.settingsPage != settingsPlugins {
-		t.Fatalf("expected redirect from settingsReadFrog to settingsPlugins, got %v", a.settingsPage)
-	}
-
-	// 3. Re-enable via Plugins page switch: restores sidebar tab and AI sub option.
-	tvClickScrolled(t, a, tt, "启用 Read Frog 插件开关")
 	tt.Frame()
 	if !a.rfPluginEnabled() {
 		t.Fatal("expected Read Frog plugin re-enabled")
@@ -845,6 +877,7 @@ func TestReadFrogCustomProviderBYOKAndCRUD(t *testing.T) {
 		settingsFile: sf,
 	})
 	a.loadSettings(sf)
+	installRFPluginForTest(t, a)
 	a.initReadFrog()
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
@@ -1100,6 +1133,7 @@ func TestReadFrogDiskCacheHitAndClear(t *testing.T) {
 			posted:       make(chan func(), 32),
 			settingsFile: sf,
 		})
+		installRFPluginForTest(t, a)
 		a.switchMode(modeTikTok)
 		a.pages = []*page{p}
 		a.rf.providers = []readfrog.CustomProvider{prov}
@@ -1168,6 +1202,7 @@ func TestReadFrogSummaryDialogAndDiskCache(t *testing.T) {
 		posted:       make(chan func(), 16),
 		settingsFile: sf,
 	})
+	installRFPluginForTest(t, a)
 	a.rf.providers = []readfrog.CustomProvider{{
 		ID:       "sum-oai",
 		Name:     "SumOAI",
@@ -1253,6 +1288,7 @@ func TestReadFrogShortcutAltC(t *testing.T) {
 	}
 	p := &page{title: "For You", list: []*slot{s}, done: true}
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	installRFPluginForTest(t, a)
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
 	a.rfTouchConfig()
@@ -1293,6 +1329,7 @@ func TestReadFrogExportSRTThreeModes(t *testing.T) {
 	t.Cleanup(func() { setDownloadDir("") })
 
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	installRFPluginForTest(t, a)
 	a.rf.cfg = readfrog.DefaultSubtitleConfig()
 	a.rf.cfg.Style.TranslationPosition = readfrog.PosAbove
 	a.rfTouchConfig()
@@ -1364,6 +1401,7 @@ func TestReadFrogLayeredPopoverFullFlow(t *testing.T) {
 	}
 	p := &page{title: "For You", list: []*slot{s}, done: true}
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	installRFPluginForTest(t, a)
 	a.switchMode(modeTikTok)
 	a.pages = []*page{p}
 	a.rf.session = readfrog.SessionData{SessionToken: "tok_pop_flow"}
@@ -1669,6 +1707,7 @@ func TestReadFrogHTTPClientReuseAndFastRegularSubtitles(t *testing.T) {
 	}
 	p1 := &page{title: "For You", list: []*slot{s1}, done: true}
 	a1 := withRoots(&app{pages: []*page{p1}, posted: make(chan func(), 32), settingsFile: sf})
+	installRFPluginForTest(t, a1)
 	a1.switchMode(modeTikTok)
 	a1.pages = []*page{p1}
 	a1.rf.session = readfrog.SessionData{SessionToken: "tok_fast_reg"}
@@ -1723,6 +1762,7 @@ func TestReadFrogHTTPClientReuseAndFastRegularSubtitles(t *testing.T) {
 	}
 	p2 := &page{title: "For You", list: []*slot{s2}, done: true}
 	a2 := withRoots(&app{pages: []*page{p2}, posted: make(chan func(), 32), settingsFile: sf})
+	installRFPluginForTest(t, a2)
 	a2.switchMode(modeTikTok)
 	a2.pages = []*page{p2}
 	a2.rf.session = readfrog.SessionData{SessionToken: "tok_fast_reg"}
@@ -1739,5 +1779,161 @@ func TestReadFrogHTTPClientReuseAndFastRegularSubtitles(t *testing.T) {
 	}
 	if summaryCalls.Load() != 1 {
 		t.Fatalf("expected ctxsum-* disk cache hit (still 1 summary call total), got %d", summaryCalls.Load())
+	}
+}
+
+func TestReadFrogPluginMarketInstallAndUninstall(t *testing.T) {
+	bundle, ok := plugin.BuiltinBundle("readfrog")
+	if !ok {
+		t.Fatal("BuiltinBundle(readfrog) missing")
+	}
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	for rel, content := range bundle.Files {
+		w, err := zw.Create("readfrog/" + rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mw, err := zw.Create("readfrog/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mw.Write(bundle.ManifestJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mdpBytes := zipBuf.Bytes()
+	sum := sha256.Sum256(mdpBytes)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readfrog-1.0.0.mdp" {
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(mdpBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "Douyin", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(sf), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := withRoots(&app{
+		pages:  []*page{stub("推荐", 1)},
+		posted: make(chan func(), 64),
+	})
+	a.loadSettings(sf)
+	t.Cleanup(func() {
+		a.pluginsClose()
+		if a.pluginReg != nil {
+			_ = a.pluginReg.Close()
+		}
+	})
+
+	// 1. Fresh install: Read Frog is NOT installed, NOT enabled, and hidden from sidebar.
+	if a.rfPluginInstalled() || a.rfPluginEnabled() {
+		t.Fatalf("expected Read Frog uninstalled initially, installed=%v enabled=%v", a.rfPluginInstalled(), a.rfPluginEnabled())
+	}
+
+	tt := newTester(a)
+	tt.SetSize(1080, 760)
+	a.openSettings(settingsPlugins)
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "Read Frog") {
+		t.Fatalf("unexpected Read Frog sidebar tab before install: %q", tt.Texts())
+	}
+
+	// Point seed item's DownloadURL to our deterministic local httptest .mdp server.
+	a.ensurePluginMarketLoaded()
+	for i := range a.pluginMarketItems {
+		if a.pluginMarketItems[i].ID == "readfrog" {
+			a.pluginMarketItems[i].DownloadURL = srv.URL + "/readfrog-1.0.0.mdp"
+			a.pluginMarketItems[i].SHA256 = wantSHA
+		}
+	}
+
+	// 2. Filter to 功能扩展 and click 一键安装 -> downloads .mdp, verifies SHA-256, compiles on moejs, mounts live!
+	if err := tt.Click("功能扩展"); err != nil {
+		t.Fatalf("click 功能扩展 filter: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("陪读蛙") || !tt.HasText("一键安装") {
+		t.Fatalf("expected 陪读蛙 card with 一键安装, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatalf("click 一键安装 on 陪读蛙: %v", err)
+	}
+	waitPluginCond(t, a, tt, "readfrog installed from market .mdp", func() bool {
+		return a.rfPluginInstalled() && !a.pluginInstalling["readfrog"]
+	})
+	if !a.rfPluginEnabled() {
+		t.Fatal("expected rfPluginEnabled() true right after market install")
+	}
+	if !slices.Contains(tt.Texts(), "Read Frog") {
+		t.Fatalf("expected Read Frog sidebar tab after install: %q", tt.Texts())
+	}
+	if !tt.HasText("设置") || !tt.HasText("自检") || !tt.HasText("卸载") || tt.HasText("打开") {
+		t.Fatalf("expected extension buttons 设置/自检/卸载 without 打开, texts=%q", tt.Texts())
+	}
+
+	// 3. Extension must stay isolated from top-bar media mode switcher and Hub sources.
+	for _, m := range a.modes.ordered() {
+		if m.isPlugin() && m.pluginID() == "readfrog" {
+			t.Fatalf("extension plugin readfrog leaked into modeLayout.ordered()")
+		}
+	}
+	if slices.Contains(a.allHubSources(), hub.Source("readfrog")) {
+		t.Fatalf("extension plugin readfrog leaked into allHubSources()")
+	}
+
+	// 4. Verify ("自检") runs moejs extensionInfo/verifyExtension hooks cleanly.
+	if err := tt.Click("自检"); err != nil {
+		t.Fatalf("click 自检: %v", err)
+	}
+	sawVerifyToast := false
+	rfDrainPostedUntil(t, a, tt, 5*time.Second, func() bool {
+		if tt.HasText("校验通过") || strings.Contains(a.toast, "校验通过") {
+			sawVerifyToast = true
+		}
+		return !a.pluginVerifying["readfrog"] && sawVerifyToast
+	})
+
+	// 5. Clicking 设置 opens Read Frog's dedicated settings tab.
+	if err := tt.Click("配置 陪读蛙"); err != nil {
+		t.Fatalf("click 设置 on readfrog card: %v", err)
+	}
+	tt.Frame()
+	if a.settingsPage != settingsReadFrog {
+		t.Fatalf("expected settingsReadFrog after clicking 设置, got %v", a.settingsPage)
+	}
+
+	// 6. Uninstalling via Plugin Market cleanly stops Read Frog and reverts to native translation.
+	a.aiSub.cfg.TranslateMode = aisub.TranslateReadFrog
+	a.openSettings(settingsPlugins)
+	tt.Frame()
+	if err := tt.Click("卸载"); err != nil {
+		t.Fatalf("click 卸载 on readfrog: %v", err)
+	}
+	tt.Frame()
+	if a.rfPluginInstalled() || a.rfPluginEnabled() {
+		t.Fatalf("expected Read Frog uninstalled & disabled after 卸载")
+	}
+	if a.aiSub.cfg.TranslateMode != aisub.TranslateFree {
+		t.Fatalf("expected TranslateMode reset to TranslateFree on uninstall, got %q", a.aiSub.cfg.TranslateMode)
+	}
+	if slices.Contains(tt.Texts(), "Read Frog") {
+		t.Fatalf("unexpected Read Frog sidebar tab after uninstall: %q", tt.Texts())
+	}
+	if !tt.HasText("一键安装") {
+		t.Fatalf("expected 一键安装 restored after uninstall: %q", tt.Texts())
 	}
 }

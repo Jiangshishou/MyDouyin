@@ -476,7 +476,7 @@ func (a *app) loadSettings(file string) {
 	}
 	for _, pm := range a.pluginManifests() {
 		id := strings.TrimSpace(pm.ID)
-		if id == "" {
+		if id == "" || pm.IsExtension() {
 			continue
 		}
 		sp := s.ModeSpeeds[id]
@@ -2734,6 +2734,9 @@ func (a *app) allAccountsRows(c *ui.Context, row func(string, string, func())) {
 	a.fqAccountSummaryRow(c, row)
 	a.xmAccountRow(c, row)
 	for _, pm := range a.pluginManifests() {
+		if pm.IsExtension() {
+			continue
+		}
 		a.pluginAccountRow(c, pm, row)
 	}
 }

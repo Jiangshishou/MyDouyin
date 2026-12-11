@@ -24,6 +24,7 @@ var pluginMarketFilterOpts = []struct {
 	{"installed", "已安装"},
 	{plugin.GroupVODDrama, "影视剧集"},
 	{plugin.GroupShortVideo, "短视频"},
+	{plugin.GroupExtension, "功能扩展"},
 	{"other", "其他"},
 }
 
@@ -194,7 +195,7 @@ func marketMatchesGroupFilter(group, filterCode string, installed bool) bool {
 	case plugin.GroupShortVideo:
 		return group == plugin.GroupShortVideo || group == plugin.GroupHongguo
 	case "other":
-		return group != "" && group != plugin.GroupVODDrama && group != plugin.GroupShortVideo && group != plugin.GroupHongguo
+		return group != "" && group != plugin.GroupVODDrama && group != plugin.GroupShortVideo && group != plugin.GroupHongguo && group != plugin.GroupExtension
 	default:
 		return group == filterCode
 	}
@@ -210,21 +211,6 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 	}
 
 	if s.searching() {
-		s.group("功能扩展", func() {
-			on := a.rfPluginEnabled()
-			s.row("Read Frog（陪读蛙）", "覆盖视频翻译入口，提供双语字幕、AI 智能断句、术语表、自定义 API 与视频总结；停用恢复原生翻译", func() {
-				ui.Row(c.Key("plg-rf-srch-act")).Gap(8).AlignItems(ui.Center).Children(func() {
-					if on {
-						if ui.Button(c.Key("plg-rf-srch-cfg"), tl("设置")).Clicked() {
-							a.openReadFrogSettings()
-						}
-					}
-					if ui.Switch(c.Key("plg-rf-srch-sw"), &on).Label(tl("启用 Read Frog 插件开关")).Changed() {
-						a.setRFPluginEnabled(on)
-					}
-				})
-			})
-		})
 		s.group("插件市场", func() {
 			s.row("自动静默更新", "后台检测到新版插件时自动下载并热更新，不打断正在播放的视频", func() {
 				if ui.Switch(c.Key("plg-auto-upd-srch"), &a.pluginAutoUpdate).Label(tl("自动静默更新开关")).Changed() && a.pluginAutoUpdate {
@@ -396,42 +382,6 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 			}
 		})
 	}
-
-	// 4. Functional extensions (Read Frog / 陪读蛙)
-	ui.Text(c, tl("功能扩展")).FontSize(12).FontWeight(600).TextColor(pal.muted).Margin(16, 4, 8, 4)
-	rfOn := a.rfPluginEnabled()
-	rfAccent := ui.Hex("#16A34A")
-	ui.Row(c.Key("plg-card-readfrog")).Padding(14, 16, 14, 14).Gap(14).Radius(12).AlignItems(ui.Center).
-		Background(pal.hover).Border(1, onOff(rfOn, rfAccent.Alpha(0.32), pal.hairline)).Children(func() {
-		ui.Box(c).Width(3).Height(38).Radius(2).Background(onOff(rfOn, rfAccent, pal.muted))
-		if readFrogLogo != nil {
-			ui.Image(c, readFrogLogo).Size(38, 38).Radius(10)
-		}
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-				ui.Text(c, tl("Read Frog（陪读蛙）")).FontSize(14).FontWeight(650).TextColor(pal.strong).SingleLine()
-				marketPill(c, "功能扩展", rfAccent.Alpha(0.15), rfAccent)
-				if rfOn {
-					okCol := ui.Hex("#10B981")
-					marketPill(c, "已启用", okCol.Alpha(0.16), okCol)
-				} else {
-					marketPill(c, "已停用", pal.press, pal.muted)
-				}
-			})
-			ui.Text(c, tl("启用后覆盖播放器字幕翻译，提供账号额度 / 自定义 API、AI 智能断句、术语表与视频总结；停用后恢复 MyDouyin 原生翻译")).
-				FontSize(12).TextColor(pal.muted).MaxLines(2)
-		})
-		ui.Row(c.Key("plg-rf-actions")).Gap(8).AlignItems(ui.Center).Children(func() {
-			if rfOn {
-				if ui.Button(c.Key("plg-rf-settings"), tl("设置")).Clicked() {
-					a.openReadFrogSettings()
-				}
-			}
-			if ui.Switch(c.Key("plg-rf-toggle"), &rfOn).Label(tl("启用 Read Frog 插件开关")).Changed() {
-				a.setRFPluginEnabled(rfOn)
-			}
-		})
-	})
 }
 
 func (a *app) mergedMarketItems(installedMap map[string]plugin.Manifest) []plugin.MarketItem {
@@ -469,6 +419,7 @@ func (a *app) renderMarketSearchRow(s *settingsUI, it plugin.MarketItem, inst pl
 	desc := marketItemDesc(it)
 	pulling := a.pluginInstalling != nil && a.pluginInstalling[it.ID]
 	hasUpdate := isInstalled && it.Version != "" && inst.Version != "" && plugin.CompareVersions(it.Version, inst.Version) > 0
+	isExt := it.IsExtension() || (isInstalled && inst.IsExtension())
 	s.row(label, desc, func() {
 		ui.Row(c.Key("plg-srch-act-" + it.ID)).Gap(8).AlignItems(ui.Center).Children(func() {
 			if !isInstalled {
@@ -483,9 +434,15 @@ func (a *app) renderMarketSearchRow(s *settingsUI, it plugin.MarketItem, inst pl
 						a.pullAndInstallMarketItem(it)
 					}
 				}
-				if ui.Button(c.Key("plg-srch-open-"+it.ID), tl("打开")).Clicked() {
-					a.settingsOpen = false
-					a.switchMode(pluginMode(it.ID))
+				if isExt {
+					if ui.Button(c.Key("plg-srch-cfg-"+it.ID), tl("设置")).Label(tl(fmt.Sprintf("配置 %s", label))).Clicked() {
+						a.openExtensionSettings(it.ID)
+					}
+				} else {
+					if ui.Button(c.Key("plg-srch-open-"+it.ID), tl("打开")).Clicked() {
+						a.settingsOpen = false
+						a.switchMode(pluginMode(it.ID))
+					}
 				}
 				if ui.Button(c.Key("plg-srch-rm-"+it.ID), tl("卸载")).Disabled(pulling).Clicked() {
 					a.uninstallPlugin(it.ID)
@@ -506,6 +463,7 @@ func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.
 	tags := marketItemTags(it)
 	pulling := a.pluginInstalling != nil && a.pluginInstalling[it.ID]
 	verifying := a.pluginVerifying != nil && a.pluginVerifying[it.ID]
+	isExt := it.IsExtension() || (isInstalled && inst.IsExtension())
 
 	verText := strings.TrimSpace(it.Version)
 	if isInstalled && strings.TrimSpace(inst.Version) != "" {
@@ -551,12 +509,18 @@ func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.
 				}
 				if it.Official {
 					marketPill(c, "官方精选", accent.Alpha(0.15), accent)
+				} else if isExt {
+					marketPill(c, "功能扩展", accent.Alpha(0.15), accent)
 				}
 				if hasUpdate {
 					marketPill(c, "有更新", pal.accent.Alpha(0.18), pal.accent)
 				} else if isInstalled {
-					okCol := ui.Hex("#10B981")
-					marketPill(c, "已安装", okCol.Alpha(0.16), okCol)
+					if it.ID == "readfrog" && !a.rfPluginEnabled() {
+						marketPill(c, "已停用", pal.press, pal.muted)
+					} else {
+						okCol := ui.Hex("#10B981")
+						marketPill(c, "已安装", okCol.Alpha(0.16), okCol)
+					}
 				}
 			})
 
@@ -565,7 +529,8 @@ func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.
 			if len(tags) > 0 {
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 					for _, tag := range tags {
-						if strings.EqualFold(tag, "官方精选") || strings.EqualFold(tag, "Official") {
+						if strings.EqualFold(tag, "官方精选") || strings.EqualFold(tag, "Official") ||
+							(isExt && (strings.EqualFold(tag, "功能扩展") || strings.EqualFold(tag, "Extension"))) {
 							continue
 						}
 						ui.Box(c).Height(19).PaddingX(7).Radius(5).Center().
@@ -613,7 +578,11 @@ func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.
 				}
 			}
 
-			if ui.Button(c.Key("plg-open-"+it.ID), tl("打开")).Clicked() {
+			if isExt {
+				if ui.Button(c.Key("plg-cfg-"+it.ID), tl("设置")).Label(tl(fmt.Sprintf("配置 %s", label))).Clicked() {
+					a.openExtensionSettings(it.ID)
+				}
+			} else if ui.Button(c.Key("plg-open-"+it.ID), tl("打开")).Clicked() {
 				a.settingsOpen = false
 				a.switchMode(pluginMode(it.ID))
 			}
@@ -795,7 +764,9 @@ func (a *app) applyInstalledBundleOpts(bundle plugin.Bundle, silent bool) (plugi
 		return plugin.Manifest{}, err
 	}
 	internPluginManifest(m)
-	hub.RegisterSource(hub.Source(m.ID), pluginDisplayLabel(m))
+	if !m.IsExtension() {
+		hub.RegisterSource(hub.Source(m.ID), pluginDisplayLabel(m))
+	}
 	if a.plugins != nil {
 		if prev := a.plugins[m.ID]; prev != nil {
 			if silent && prev.player != nil {
@@ -816,6 +787,9 @@ func (a *app) applyInstalledBundleOpts(bundle plugin.Bundle, silent bool) (plugi
 		delete(a.pluginLogos, m.ID)
 	}
 	a.modes.reg = reg
+	if m.ID == "readfrog" {
+		a.rfOnPluginInstalled()
+	}
 	if !silent {
 		a.toast = fmt.Sprintf("已安装插件：%s", pluginDisplayLabel(m))
 	}
@@ -892,12 +866,17 @@ func (a *app) uninstallPlugin(id string) {
 	if a.pluginLogos != nil {
 		delete(a.pluginLogos, id)
 	}
-	hub.UnregisterSource(hub.Source(id))
-	if a.mode == pluginMode(id) {
-		a.switchMode(modeDouyin)
+	if !prevManifest.IsExtension() {
+		hub.UnregisterSource(hub.Source(id))
+		if a.mode == pluginMode(id) {
+			a.switchMode(modeDouyin)
+		}
+		if a.split.side == pluginMode(id) {
+			a.splitClose()
+		}
 	}
-	if a.split.side == pluginMode(id) {
-		a.splitClose()
+	if id == "readfrog" {
+		a.rfOnPluginUninstalled()
 	}
 	a.toast = fmt.Sprintf("已卸载插件：%s", pluginDisplayLabel(prevManifest))
 }

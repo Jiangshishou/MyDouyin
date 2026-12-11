@@ -118,21 +118,21 @@ func parseModeWith(s string, reg *plugin.Registry) appMode {
 		return m
 	}
 	if reg != nil {
-		if pm, ok := reg.FindByAlias(s); ok {
+		if pm, ok := reg.FindByAlias(s); ok && !pm.IsExtension() {
 			internPluginManifest(pm)
 			return pluginMode(pm.ID)
 		}
 		return modeDouyin
 	}
 	if defaultPluginReg != nil {
-		if pm, ok := defaultPluginReg.FindByAlias(s); ok {
+		if pm, ok := defaultPluginReg.FindByAlias(s); ok && !pm.IsExtension() {
 			internPluginManifest(pm)
 			return pluginMode(pm.ID)
 		}
 	}
 	pluginModesMu.RLock()
 	for _, pm := range pluginKnownManifests {
-		if pm.MatchesAlias(s) {
+		if !pm.IsExtension() && pm.MatchesAlias(s) {
 			id := pm.ID
 			pluginModesMu.RUnlock()
 			return pluginMode(id)
@@ -1052,7 +1052,7 @@ func (l modeLayout) availableModes() []appMode {
 	out = append(out, builtinModes...)
 	for _, pm := range pms {
 		id := strings.TrimSpace(pm.ID)
-		if id == "" {
+		if id == "" || pm.IsExtension() {
 			continue
 		}
 		m := pluginMode(id)
@@ -1067,7 +1067,7 @@ func (l modeLayout) groupModes(gid modeGroupID) []appMode {
 	out := slices.Clone(modeGroupDefs[gid].modes)
 	for _, pm := range l.manifests() {
 		id := strings.TrimSpace(pm.ID)
-		if id != "" && pluginModeGroupID(pm.EffectiveGroup()) == gid {
+		if id != "" && !pm.IsExtension() && pluginModeGroupID(pm.EffectiveGroup()) == gid {
 			m := pluginMode(id)
 			if !slices.Contains(out, m) {
 				out = append(out, m)

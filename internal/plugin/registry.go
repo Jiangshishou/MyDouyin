@@ -804,6 +804,43 @@ func Verify(ctx context.Context, inst Instance, probeNetwork bool) VerifyReport 
 		}
 		return m.ID + " (" + m.Label + ")", nil
 	})
+	if m.IsExtension() {
+		addStep("extension", func() (string, error) {
+			ext, ok := inst.(ExtensionInstance)
+			if !ok {
+				return fmt.Sprintf("extension (%d capabilities)", len(m.Capabilities)), nil
+			}
+			var parts []string
+			if info, err := ext.ExtensionInfo(ctx); err != nil {
+				if !errors.Is(err, ErrUnsupported) {
+					return "", err
+				}
+			} else {
+				desc := strings.TrimSpace(info.Summary)
+				if desc == "" {
+					desc = strings.TrimSpace(info.Kind)
+				}
+				if desc != "" {
+					parts = append(parts, desc)
+				}
+				if len(info.Capabilities) > 0 {
+					parts = append(parts, fmt.Sprintf("%d capabilities", len(info.Capabilities)))
+				}
+			}
+			if msg, err := ext.VerifyExtension(ctx); err != nil {
+				if !errors.Is(err, ErrUnsupported) {
+					return "", err
+				}
+			} else if trimmed := strings.TrimSpace(msg); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+			if len(parts) == 0 {
+				return fmt.Sprintf("extension (%d capabilities)", len(m.Capabilities)), nil
+			}
+			return strings.Join(parts, " | "), nil
+		})
+		return rep
+	}
 	addStep("channels", func() (string, error) {
 		chs, err := inst.Channels(ctx)
 		if err != nil {

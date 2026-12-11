@@ -625,14 +625,14 @@ func parseCLIModeWithRegistry(token string, reg *plugin.Registry) (appMode, bool
 		return modeXimalaya, true
 	}
 	if reg != nil {
-		if m, ok := reg.FindByAlias(key); ok {
+		if m, ok := reg.FindByAlias(key); ok && !m.IsExtension() {
 			internPluginManifest(m)
 			return pluginMode(m.ID), true
 		}
 		return modeDouyin, false
 	}
 	if defaultPluginReg != nil {
-		if m, ok := defaultPluginReg.FindByAlias(key); ok {
+		if m, ok := defaultPluginReg.FindByAlias(key); ok && !m.IsExtension() {
 			internPluginManifest(m)
 			return pluginMode(m.ID), true
 		}

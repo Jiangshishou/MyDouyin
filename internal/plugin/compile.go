@@ -37,6 +37,8 @@ type pluginHooks struct {
 	authStatus      resolvedHook
 	importCookie    resolvedHook
 	logout          resolvedHook
+	extensionInfo   resolvedHook
+	verifyExtension resolvedHook
 }
 
 type compiledPlugin struct {
@@ -114,7 +116,16 @@ func resolveAllHooks(mod *moejs.Module) pluginHooks {
 		authStatus:      resolveOneHook(mod, "authStatus"),
 		importCookie:    resolveOneHook(mod, "importCookie"),
 		logout:          resolveOneHook(mod, "logout"),
+		extensionInfo:   resolveOneHook(mod, "extensionInfo"),
+		verifyExtension: resolveVerifyExtensionHook(mod),
 	}
+}
+
+func resolveVerifyExtensionHook(mod *moejs.Module) resolvedHook {
+	if rh := resolveOneHook(mod, "verifyExtension"); rh.ok {
+		return rh
+	}
+	return resolveOneHook(mod, "verify")
 }
 
 func (cp *compiledPlugin) findEntryPath(manifestEntry string) (string, error) {

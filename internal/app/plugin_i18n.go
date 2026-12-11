@@ -274,4 +274,10 @@ func init() {
 	enText["正在搜索电台库…"] = "Searching radio directory…"
 	enText["没有找到匹配的电台"] = "No matching stations found"
 	enText["FM · LIVE"] = "FM · LIVE"
+	enText["陪读蛙"] = "Read Frog"
+	enText["双语字幕"] = "Bilingual Subtitles"
+	enText["AI 断句"] = "AI Segment"
+	enText["云端转录"] = "Cloud ASR"
+	enText["自定义 API"] = "Custom API"
+	enText["配置 %s"] = "Configure %s"
 }

@@ -1217,6 +1217,9 @@ func (a *app) webdavBackupBundle(now time.Time) (davBackupBundle, error) {
 		}
 		bundle.tvboxState = tvState
 		for _, m := range a.pluginManifests() {
+			if m.IsExtension() {
+				continue
+			}
 			id := sanitizePluginFileID(m.ID)
 			if id == "" {
 				continue

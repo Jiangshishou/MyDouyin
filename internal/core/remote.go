@@ -213,6 +213,9 @@ func parseOpenWithPlugins(text string, reg *plugin.Registry) (openTarget, bool) 
 	}
 	if reg != nil {
 		for _, m := range reg.Manifests() {
+			if m.IsExtension() {
+				continue
+			}
 			if m.MatchesHost(u.Hostname()) {
 				if itemID, _, _, matched := m.MatchOpen(raw); matched && itemID != "" {
 					return openTarget{Source: Mode(m.ID), ID: itemID, URL: raw}, true
@@ -285,7 +288,7 @@ func parseOpenSearchFallbackWithPlugins(text string, reg *plugin.Registry) (quer
 		if raw := reURL.FindString(trimmed); raw != "" {
 			if u, err := url.Parse(raw); err == nil {
 				for _, m := range reg.Manifests() {
-					if !m.MatchesHost(u.Hostname()) {
+					if m.IsExtension() || !m.MatchesHost(u.Hostname()) {
 						continue
 					}
 					if _, _, sq, matched := m.MatchOpen(raw); matched && sq != "" {

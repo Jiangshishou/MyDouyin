@@ -20,19 +20,24 @@ const (
 	GroupVODDrama       = "vod_drama"
 	GroupLiveHub        = "live_hub"
 	GroupReadListen     = "read_listen"
+	GroupExtension      = "extension"
 )
 
 const (
-	CapHome       = "home"
-	CapCatalog    = "catalog"
-	CapShortDrama = "short_drama"
-	CapCalendar   = "calendar"
-	CapDetail     = "detail"
-	CapSearch     = "search"
-	CapSuggest    = "suggest"
-	CapDanmaku    = "danmaku"
-	CapAISearch   = "ai_search"
-	CapCookieAuth = "cookie_auth"
+	CapHome              = "home"
+	CapCatalog           = "catalog"
+	CapShortDrama        = "short_drama"
+	CapCalendar          = "calendar"
+	CapDetail            = "detail"
+	CapSearch            = "search"
+	CapSuggest           = "suggest"
+	CapDanmaku           = "danmaku"
+	CapAISearch          = "ai_search"
+	CapCookieAuth        = "cookie_auth"
+	CapSubtitleTranslate = "subtitle_translate"
+	CapSubtitleSegment   = "subtitle_segment"
+	CapCloudASR          = "cloud_asr"
+	CapVideoSummary      = "video_summary"
 )
 
 // RuntimeConfig configures network and persistence paths for one plugin instance.
@@ -115,6 +120,12 @@ func (m Manifest) EffectiveGroup() string {
 		return g
 	}
 	return GroupVODDrama
+}
+
+// IsExtension reports whether the plugin declares itself a functional extension
+// (such as subtitle translation) rather than a media feed channel.
+func (m Manifest) IsExtension() bool {
+	return strings.EqualFold(strings.TrimSpace(m.Group), GroupExtension)
 }
 
 func (m Manifest) EffectiveAccent() string {
@@ -512,6 +523,23 @@ type Instance interface {
 // progressive danmaku batches (such as window 0 before remaining windows).
 type DanmakuStreamer interface {
 	DanmakuStream(ctx context.Context, episodeID string, onBatch func([]DanmakuItem)) ([]DanmakuItem, error)
+}
+
+// ExtensionInfo describes metadata returned by an extension plugin's extensionInfo hook.
+type ExtensionInfo struct {
+	ID           string   `json:"id"`
+	Version      string   `json:"version,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	BaseURL      string   `json:"baseUrl,omitempty"`
+	Platforms    []string `json:"platforms,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+}
+
+// ExtensionInstance is optionally implemented by extension plugins (GroupExtension).
+type ExtensionInstance interface {
+	ExtensionInfo(ctx context.Context) (ExtensionInfo, error)
+	VerifyExtension(ctx context.Context) (string, error)
 }
 
 // Factory builds an Instance for a custom/mock registered plugin (used in tests

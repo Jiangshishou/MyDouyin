@@ -24,6 +24,8 @@ const (
 	DefaultMarketURL = "https://dl.imclawd.tech/mydouyin/plugins/index.json"
 	// GitHubMarketURL is the official GitHub plugin repository index fallback.
 	GitHubMarketURL = "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/index.json"
+	// ForkMarketURL hosts the Read Frog extension market index alongside this fork.
+	ForkMarketURL = "https://raw.githubusercontent.com/Jiangshishou/mydouyin-plugins/main/index.json"
 
 	maxMarketIndexBytes = 2 << 20 // 2 MiB
 	marketFetchTimeout  = 15 * time.Second
@@ -49,6 +51,11 @@ type MarketItem struct {
 	SHA256        string   `json:"sha256,omitempty"`
 	Official      bool     `json:"official,omitempty"`
 	IconPNG       []byte   `json:"-"`
+}
+
+// IsExtension reports whether the market item is a functional extension plugin.
+func (m MarketItem) IsExtension() bool {
+	return strings.EqualFold(strings.TrimSpace(m.Group), GroupExtension)
 }
 
 // MarketIndex is the JSON payload served by a Plugin Market subscription URL.
@@ -81,6 +88,18 @@ func SeedMarketItems() []MarketItem {
 			radioCaps = slices.Clone(m.Capabilities)
 			if strings.TrimSpace(m.Version) != "" {
 				radioVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	var rfPNG []byte
+	var rfCaps []string
+	rfVer := "1.0.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/readfrog"); err == nil {
+		if m, merr := readManifestFromFS(sub, false, ""); merr == nil {
+			rfPNG = m.PNGBytes
+			rfCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				rfVer = strings.TrimSpace(m.Version)
 			}
 		}
 	}
@@ -120,6 +139,24 @@ func SeedMarketItems() []MarketItem {
 			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/radio-" + radioVer + ".mdp",
 			Official:      true,
 			IconPNG:       radioPNG,
+		},
+		{
+			ID:            "readfrog",
+			Name:          "Read Frog",
+			Label:         "陪读蛙",
+			LabelEn:       "Read Frog",
+			Version:       rfVer,
+			Author:        "Read Frog / Community",
+			Description:   "视频双语字幕翻译与 AI 智能断句扩展，支持 Read Frog 账号额度、云端字幕转录、自定义 API、术语表与视频总结",
+			DescriptionEn: "Bilingual video subtitle translation and AI segmentation extension supporting Read Frog credits, cloud ASR, custom APIs, glossary, and video summary",
+			Group:         GroupExtension,
+			AccentColor:   "#16A34A",
+			Capabilities:  rfCaps,
+			Tags:          []string{"功能扩展", "双语字幕", "AI 断句", "云端转录", "自定义 API"},
+			TagsEn:        []string{"Extension", "Bilingual Subtitles", "AI Segment", "Cloud ASR", "Custom API"},
+			DownloadURL:   "https://raw.githubusercontent.com/Jiangshishou/mydouyin-plugins/main/dist/readfrog-" + rfVer + ".mdp",
+			Official:      false,
+			IconPNG:       rfPNG,
 		},
 	}
 }
@@ -204,12 +241,15 @@ func FetchMarket(ctx context.Context, client *http.Client, extraSources []string
 		} else if idx, gerr := FetchMarketIndex(ctx, hc, GitHubMarketURL); gerr == nil {
 			merge(idx.Plugins)
 		}
+		if idx, ferr := FetchMarketIndex(ctx, hc, ForkMarketURL); ferr == nil {
+			merge(idx.Plugins)
+		}
 	}
 
 	var firstExtraErr error
 	for _, src := range extraSources {
 		src = strings.TrimSpace(src)
-		if src == "" || src == DefaultMarketURL || src == GitHubMarketURL {
+		if src == "" || src == DefaultMarketURL || src == GitHubMarketURL || src == ForkMarketURL {
 			continue
 		}
 		idx, err := FetchMarketIndex(ctx, hc, src)
@@ -251,10 +291,8 @@ func PullMarketItem(ctx context.Context, client *http.Client, item MarketItem) (
 		if err == nil {
 			return b, nil
 		}
-		if item.Official {
-			if seed, ok := BuiltinBundle(item.ID); ok {
-				return seed, nil
-			}
+		if seed, ok := BuiltinBundle(item.ID); ok {
+			return seed, nil
 		}
 		return Bundle{}, err
 	}

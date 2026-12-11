@@ -105,7 +105,7 @@ func (a *app) allHubSources() []hub.Source {
 	out = append(out, builtinHubSources...)
 	for _, m := range pms {
 		id := strings.TrimSpace(m.ID)
-		if id == "" {
+		if id == "" || m.IsExtension() {
 			continue
 		}
 		src := hub.Source(id)
@@ -388,6 +388,9 @@ func (a *app) hubEnsureWatched() {
 			}
 		}
 		for _, m := range a.pluginManifests() {
+			if m.IsExtension() {
+				continue
+			}
 			if hp := a.pluginHistoryPath(m.ID); hp != "" {
 				if _, err := os.Stat(hp); err == nil {
 					seen[hub.Source(m.ID)] = true

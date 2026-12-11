@@ -246,8 +246,60 @@ func (a *app) rfLoggedIn() bool {
 	return strings.TrimSpace(a.rf.session.SessionToken) != ""
 }
 
+func (a *app) rfPluginInstalled() bool {
+	if a == nil {
+		return false
+	}
+	reg := a.ensurePluginRegistry()
+	if reg == nil {
+		return false
+	}
+	_, ok := reg.Manifest("readfrog")
+	return ok
+}
+
 func (a *app) rfPluginEnabled() bool {
-	return a.rfConfig().IsPluginEnabled()
+	return a.rfPluginInstalled() && a.rfConfig().IsPluginEnabled()
+}
+
+func (a *app) rfOnPluginInstalled() {
+	if a == nil {
+		return
+	}
+	a.rfEnsureConfig()
+	if a.rf.cfg.PluginEnabled != nil && !*a.rf.cfg.PluginEnabled {
+		on := true
+		a.rf.cfg.PluginEnabled = &on
+		a.rfTouchConfig()
+	}
+	if a.rf.session.SessionToken == "" && len(a.rf.providers) == 0 && a.rfProfileDir() != "" {
+		a.initReadFrog()
+	} else {
+		a.rfSyncAISubFields()
+	}
+}
+
+func (a *app) rfOnPluginUninstalled() {
+	if a == nil {
+		return
+	}
+	a.rfStopAllPlayerSessions()
+	a.rfCloseSummaryDialog()
+	if a.aiSub.cfg.TranslateMode == aisub.TranslateReadFrog {
+		a.aiSub.cfg.TranslateMode = aisub.TranslateFree
+	}
+	if a.settingsPage == settingsReadFrog {
+		a.settingsPage = settingsPlugins
+	}
+}
+
+func (a *app) openExtensionSettings(id string) {
+	switch strings.TrimSpace(id) {
+	case "readfrog":
+		a.openReadFrogSettings()
+	default:
+		a.openSettings(settingsPlugins)
+	}
 }
 
 func (a *app) setRFPluginEnabled(on bool) {
@@ -256,14 +308,7 @@ func (a *app) setRFPluginEnabled(on bool) {
 	a.rf.cfg.PluginEnabled = &val
 	a.rfTouchConfig()
 	if !on {
-		a.rfStopAllPlayerSessions()
-		a.rfCloseSummaryDialog()
-		if a.aiSub.cfg.TranslateMode == aisub.TranslateReadFrog {
-			a.aiSub.cfg.TranslateMode = aisub.TranslateFree
-		}
-		if a.settingsPage == settingsReadFrog {
-			a.settingsPage = settingsPlugins
-		}
+		a.rfOnPluginUninstalled()
 		a.toast = "已停用 Read Frog（陪读蛙），恢复 MyDouyin 原生翻译"
 		return
 	}

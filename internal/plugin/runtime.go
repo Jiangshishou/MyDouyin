@@ -1,8 +1,8 @@
 package plugin
 
 import (
-	"context"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -904,4 +904,20 @@ func (s *scriptInstance) ImportCookie(raw string) error {
 
 func (s *scriptInstance) Logout(ctx context.Context) error {
 	return s.callHook(ctx, s.compiled.hooks.logout, nil, nil)
+}
+
+func (s *scriptInstance) ExtensionInfo(ctx context.Context) (ExtensionInfo, error) {
+	var out ExtensionInfo
+	if err := s.callHook(ctx, s.compiled.hooks.extensionInfo, nil, &out); err != nil {
+		return ExtensionInfo{}, err
+	}
+	return out, nil
+}
+
+func (s *scriptInstance) VerifyExtension(ctx context.Context) (string, error) {
+	var out string
+	if err := s.callHook(ctx, s.compiled.hooks.verifyExtension, nil, &out); err != nil {
+		return "", err
+	}
+	return out, nil
 }

@@ -107,7 +107,9 @@ func internPluginManifest(m plugin.Manifest) {
 	if id == "" {
 		return
 	}
-	_ = pluginMode(id)
+	if !m.IsExtension() {
+		_ = pluginMode(id)
+	}
 	pluginModesMu.Lock()
 	pluginKnownManifests[id] = m
 	pluginModesMu.Unlock()

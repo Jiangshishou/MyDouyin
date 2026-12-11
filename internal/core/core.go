@@ -361,7 +361,7 @@ func (c *Core) syncPluginModes() {
 	seen := make(map[Mode]bool, len(manifests))
 	for _, m := range manifests {
 		id := strings.TrimSpace(m.ID)
-		if id == "" {
+		if id == "" || m.IsExtension() {
 			continue
 		}
 		mode := Mode(id)

@@ -81,7 +81,7 @@ func (a *app) hubProviders() []hub.Provider {
 		ps = append(ps, xmHubProvider{x: a.xm})
 	}
 	for _, m := range a.pluginManifests() {
-		if strings.TrimSpace(m.ID) != "" {
+		if strings.TrimSpace(m.ID) != "" && !m.IsExtension() {
 			ps = append(ps, pluginHubProvider{a: a, manifest: m})
 		}
 	}

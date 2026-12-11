@@ -1,0 +1,23 @@
+{
+  "id": "readfrog",
+  "version": "1.0.0",
+  "name": "Read Frog",
+  "label": "陪读蛙",
+  "aliases": ["readfrog", "read-frog", "陪读蛙", "rf"],
+  "group": "extension",
+  "accentColor": "#16A34A",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "network": {
+    "baseUrl": "https://www.readfrog.app",
+    "proxyPolicy": "system",
+    "allowedHosts": ["www.readfrog.app", "readfrog.app", "*.readfrog.app"]
+  },
+  "capabilities": [
+    "subtitle_translate",
+    "subtitle_segment",
+    "cloud_asr",
+    "video_summary"
+  ]
+}

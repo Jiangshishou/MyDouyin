@@ -409,6 +409,9 @@ func (s *Server) syncPluginSources() {
 		return
 	}
 	for _, m := range s.plugins.Manifests() {
+		if m.IsExtension() {
+			continue
+		}
 		hub.RegisterSource(hub.Source(m.ID), m.Label)
 	}
 }
